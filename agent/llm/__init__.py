@@ -21,12 +21,12 @@ __all__ = [
 
 
 def build_providers() -> list:
-    """The configured chain: the primary gateway first when it has a key, then Gemini.
+    """The configured chain: the Gemini models in MODELS, then the primary gateway.
 
     A provider that cannot be constructed (a missing or rejected key at client setup)
-    is left out instead of stopping the process. When PRIMARY_PROVIDER_LAST is set,
-    the primary goes after the Gemini models: that is the setting to use if the
-    gateway turns out not to support tool calls.
+    is left out instead of stopping the process. The primary stays last until
+    scripts/check_models.py confirms that it can call tools; set PRIMARY_PROVIDER_LAST=0
+    after that to put it first. An entry that is not a model ID is never built.
     """
     primary = None
     if config.PRIMARY_PROVIDER_API_KEY:
@@ -40,7 +40,7 @@ def build_providers() -> list:
             logger.warning("primary provider could not be configured: %s", type(exc).__name__)
 
     providers: list = []
-    for model in config.MODELS:
+    for model in config.valid_models(config.MODELS):
         try:
             providers.append(GeminiProvider(model=model, api_key=config.GEMINI_API_KEY))
         except Exception as exc:

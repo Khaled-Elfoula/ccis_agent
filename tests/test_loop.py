@@ -150,6 +150,19 @@ def test_a_missing_model_is_dropped_for_the_process(no_pause):
     assert len(main.requests) == 1
 
 
+
+def test_a_400_on_one_model_moves_to_the_next(no_pause):
+    """A model name the API rejects with 400 is skipped, not dropped for the process."""
+    rejected = ProviderError("gemini:bad-name: HTTP 400", status=400)
+    bad = FakeProvider([rejected, rejected], "gemini:bad-name")
+    good = FakeProvider([text_response("تم"), text_response("مرة أخرى")], "gemini:good")
+    agent = build([bad, good])
+
+    assert agent.reply(1, "hi") == "تم"
+    assert agent.last_model[1] == "gemini:good"
+    assert agent.reply(2, "hi") == "مرة أخرى"
+    assert len(bad.requests) == 2
+
 def test_reset_clears_the_history(recorded_tools):
     agent, provider = make_agent([text_response("أولاً"), text_response("ثانياً")])
     agent.reply(7, "hi")

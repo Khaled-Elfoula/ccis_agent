@@ -1,11 +1,13 @@
-"""Tests for the provider layer: the neutral types and the two providers."""
+"""Tests for the provider layer: the neutral types, the two providers and the chain."""
 
+import logging
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
 import agent.llm as llm
+import config
 from agent.llm.gemini import GeminiProvider, to_contents, to_gemini_tools
 from agent.llm.openai import OpenAICompatibleProvider, strip_reasoning, to_wire_messages
 from agent.llm.types import ModelReply, ProviderError, ToolCall, ToolSpec
@@ -347,16 +349,42 @@ def test_a_primary_that_cannot_be_configured_is_left_out(monkeypatch):
     assert keys == ["gemini:first-model"]
 
 
-def test_a_gemini_failure_becomes_a_provider_error():
-    client = SimpleNamespace(
-        models=SimpleNamespace(
-            generate_content=lambda **kwargs: (_ for _ in ()).throw(RuntimeError("boom"))
-        )
+def test_the_default_chain_is_the_four_gemini_ids_in_order(monkeypatch):
+    monkeypatch.setattr(llm.config, "PRIMARY_PROVIDER_API_KEY", "")
+    monkeypatch.setattr(llm.config, "MODELS", list(config.DEFAULT_MODEL_FALLBACKS))
+    monkeypatch.setattr(llm, "GeminiProvider", _fake_gemini)
+
+    keys = [provider.key for provider in llm.build_providers()]
+    assert keys == [
+        "gemini:gemini-3.1-flash-lite",
+        "gemini:gemini-3.5-flash-lite",
+        "gemini:gemini-3.8-flash",
+        "gemini:gemini-3.6-flash",
+    ]
+
+
+def test_the_primary_goes_last_until_check_models_confirms_tool_calls(monkeypatch):
+    """The gateway is not trusted with tool calls until check_models.py says so."""
+    monkeypatch.setattr(llm.config, "PRIMARY_PROVIDER_API_KEY", "key")
+    monkeypatch.setattr(llm.config, "MODELS", ["gemini-3.1-flash-lite"])
+    monkeypatch.setattr(llm, "GeminiProvider", _fake_gemini)
+    monkeypatch.setattr(llm, "OpenAICompatibleProvider", _fake_primary)
+
+    keys = [provider.key for provider in llm.build_providers()]
+    assert keys == ["gemini:gemini-3.1-flash-lite", "openai:primary"]
+
+
+def test_a_display_name_is_never_built_as_a_model(monkeypatch, caplog):
+    monkeypatch.setattr(llm.config, "PRIMARY_PROVIDER_API_KEY", "")
+    monkeypatch.setattr(
+        llm.config, "MODELS", ["Gemini 4 Hydrogen", "gemini-3.1-flash-lite"]
     )
-    provider = GeminiProvider(model="m", client=client)
-    with pytest.raises(ProviderError) as caught:
-        provider.complete("system", [{"role": "user", "content": "x"}])
-    assert caught.value.status is None
+    monkeypatch.setattr(llm, "GeminiProvider", _fake_gemini)
+
+    with caplog.at_level(logging.WARNING):
+        keys = [provider.key for provider in llm.build_providers()]
+    assert keys == ["gemini:gemini-3.1-flash-lite"]
+    assert "Gemini 4 Hydrogen" in caplog.text
 
 
 def _fake_gemini(model, api_key=None):

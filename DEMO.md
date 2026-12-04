@@ -80,20 +80,22 @@ py -m scrapers.run --deadlines             # only the academic-movements table
 py -m scrapers.run --catalog               # only the SE course catalog
 py -m scrapers.run --programs              # only the three degree-program pages
 py -m scrapers.run --faculty --resume      # faculty lists and profiles (skips downloaded profiles)
-py scripts/behavior_check.py               # prompt, term context, tools and guards, no network
-py scripts/check_models.py                 # each model in the chain: text answer and a tool call
+py scripts/behavior_check.py               # 7 offline checks, then 20 live messages and their replies
+py scripts/check_models.py                 # per model: reachable, key accepted, text, tool calls, shape
 py scripts/prepare_deploy.py               # checkpoint the DB, show its size, print the git commands
 py -m pytest -q                            # the whole test suite
 py main.py                                 # start the Telegram bot
 ```
 
+The Gemini chain is `gemini-3.1-flash-lite` (main), `gemini-3.5-flash-lite`, `gemini-3.8-flash`,
+`gemini-3.6-flash`. Only lowercase API IDs are accepted; anything else is dropped at startup with a warning,
+because the API answers a display name with a 400. The gateway (DeepSeek) sits last until
+`scripts/check_models.py` shows it can call tools; then set `PRIMARY_PROVIDER_LAST=0` to put it first.
+
 `--all` refreshes the college pages (including the three degree-program pages), the five faculty lists, the
 calendar, the academic-movements table and the course catalog, then prints the row count of each table. It
 does **not** fetch profiles; use `--faculty` for those. Faculty profile scraping is paused: the host was
 throttling profile requests, so the stored 314 rows stay as they are.
-
-The database is refreshed by hand and then committed. The bot never scrapes on a schedule and never while a
-user waits.
 
 The database is refreshed by hand and then committed. The bot never scrapes on a schedule and never while a
 user waits.

@@ -39,11 +39,11 @@ cp .env.example .env      # then fill in the token, the Gemini key and the model
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | Bot token from BotFather |
 | `GEMINI_API_KEY` | Google AI Studio key, for the Gemini fallbacks |
-| `MODELS` | Gemini models tried in order; defaults to `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-3.6-flash`, `Gemini 4 Hydrogen` |
-| `PRIMARY_PROVIDER_API_KEY` | Key for the primary gateway; when set, it leads the chain |
+| `MODELS` | Gemini models tried in order; defaults to `gemini-3.1-flash-lite` (the main model), `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-3.6-flash`. Only lowercase API IDs are accepted: a display name is dropped at startup with a warning |
+| `PRIMARY_PROVIDER_API_KEY` | Key for the primary gateway; without it the chain is the Gemini models alone |
 | `PRIMARY_PROVIDER_BASE_URL` | Gateway base URL, default `https://ai-gateway.seai-x.com/inference/v1` |
-| `PRIMARY_PROVIDER_MODEL` | Gateway model, default `DeepSeek-V4.1-Flash` |
-| `PRIMARY_PROVIDER_LAST` | `1` puts the gateway after the Gemini models, for a gateway that cannot call tools |
+| `PRIMARY_PROVIDER_MODEL` | Gateway model, default `DeepSeek-V4.1-Flash` (the gateway's own ID, not filtered) |
+| `PRIMARY_PROVIDER_LAST` | Default `1`: the gateway goes after the Gemini models until `scripts/check_models.py` reports that it can call tools. Set `0` after that to put it first |
 | `MAX_TOOL_CALLS` | Tool calls per user message, default 4 |
 | `HISTORY_MESSAGES` | Messages kept per chat in memory, default 10 |
 | `STALE_AFTER_DAYS` | After this many days a result is flagged as possibly changed, default 30 |
@@ -97,12 +97,15 @@ saved HTML fixtures. The calendar, academic-movements and course-catalog parsers
 `tests/fixtures/calendar/current.html`, `tests/fixtures/deadlines/academic_table.html` and
 `tests/fixtures/catalog/se_course_catalog.html`.
 
-Two scripts check what the suite cannot. `behavior_check.py` needs no key and no network; `check_models.py`
-needs the keys and a network, and tells you which models in the chain can serve a turn.
+Two scripts check what the suite cannot. `behavior_check.py` runs the offline checks first, then sends
+twenty live messages (insults, out-of-scope questions, injection, safety, ranking, personal data, mixed
+language) and prints each reply with the model that answered. `check_models.py` needs the keys and a
+network, and reports for every model in the chain whether it was reachable, whether the key was accepted,
+whether it answered text and whether it called a tool, with the shape of each reply.
 
 ```bash
-python scripts/behavior_check.py   # prompt, term context, tools and answer guards, no network
-python scripts/check_models.py     # each model in the chain: text answer and a tool call
+python scripts/behavior_check.py   # 7 offline checks, then 20 live messages and their replies
+python scripts/check_models.py     # per model: reachable, key accepted, text, tool calls, shape
 ```
 
 ## Layout

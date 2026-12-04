@@ -125,11 +125,11 @@ Tool definitions and the conversation are written once in a neutral shape (`agen
 | Provider | Speaks | Where |
 |---|---|---|
 | `OpenAICompatibleProvider` | `POST {base_url}/chat/completions`, Bearer auth, `tools` + `tool_choice` | The primary gateway (`PRIMARY_PROVIDER_*`) |
-| `GeminiProvider` | `google-genai` `generate_content` with function declarations | The Gemini fallbacks (`MODELS`) |
+| `GeminiProvider` | `google-genai` `generate_content` with function declarations | The Gemini chain (`MODELS`) |
 
-`build_providers()` in `agent/llm/__init__.py` builds the chain: the primary gateway first when `PRIMARY_PROVIDER_API_KEY` is set, then every model in `MODELS`. `PRIMARY_PROVIDER_LAST=1` moves the primary to the end, which is the setting to use when the gateway cannot call tools. A provider that cannot be constructed is left out instead of stopping the process.
+`build_providers()` in `agent/llm/__init__.py` builds the chain: every model in `MODELS` in order, then the primary gateway when `PRIMARY_PROVIDER_API_KEY` is set. `PRIMARY_PROVIDER_LAST` defaults to `1`, so the gateway stays last until `scripts/check_models.py` reports that it can call tools; set it to `0` after that to put the gateway first. A provider that cannot be constructed is left out instead of stopping the process. An entry that is not a lowercase API ID (letters, digits, dots and hyphens) is dropped with a warning by `config.valid_models`, so a display name never becomes a provider.
 
-The loop walks the chain once, then once more after a short pause, inside a 75-second budget per turn (`agent/loop.py`). A 404 drops a model for the process; a 429 or 503 cools it for 60 seconds. `scripts/check_models.py` asks each model in the chain two questions (one plain, one that needs a tool) and says whether it can serve a turn.
+The loop walks the chain once, then once more after a short pause, inside a 75-second budget per turn (`agent/loop.py`). A 404 drops a model for the process; a 429 or 503 cools it for 60 seconds; any other error, including a 400 on a bad model name, moves on to the next model. `scripts/check_models.py` asks each model two questions (one plain, one that needs a tool) and reports reachability, whether the key was accepted, whether it answered text and whether it called the tool, with the shape of each reply.
 
 ### Tools (what the model can call)
 The model learns about tools from the tool definitions in `agent/llm/specs.py` (name, description, JSON schema), not from the prompt. Write each description clearly: what it does, when to use it, what it returns. Signatures are in `spec.md` section 8. `agent/tools.py` holds the handlers; `HANDLERS` and `TOOL_SPECS` must stay in step, and `scripts/behavior_check.py` fails when they drift.

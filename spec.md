@@ -349,19 +349,23 @@ Allowed hosts: `ccis.ksu.edu.sa`, `cs.ksu.edu.sa`, `fac.ksu.edu.sa`, `faculty.ks
 `.env`:
 ```
 TELEGRAM_BOT_TOKEN=
-GEMINI_API_KEY=               # the Gemini fallbacks
-MODELS=                       # comma-separated Gemini models, tried in order
+GEMINI_API_KEY=               # the Gemini models
+MODELS=                       # Gemini API IDs, tried in order; the first is the main model
 PRIMARY_PROVIDER_BASE_URL=    # default https://ai-gateway.seai-x.com/inference/v1
 PRIMARY_PROVIDER_MODEL=       # default DeepSeek-V4.1-Flash
-PRIMARY_PROVIDER_API_KEY=      # when set, the primary gateway leads the chain
-PRIMARY_PROVIDER_LAST=        # 1 puts the primary after the Gemini models
+PRIMARY_PROVIDER_API_KEY=     # when set, the primary gateway joins the chain
+PRIMARY_PROVIDER_LAST=        # default 1: the primary after the Gemini models until check_models says it calls tools
 MAX_TOOL_CALLS=4
 HISTORY_MESSAGES=10
 STALE_AFTER_DAYS=30
 DB_PATH=                      # optional; defaults to db/ccis.sqlite
 ```
 
-`MODEL` and `MODEL_FALLBACKS` are still read for the startup check and older `.env` files: `MODEL` is the primary model when it has a key, else the first of `MODELS`. The chain is the primary gateway first (only when `PRIMARY_PROVIDER_API_KEY` is set), then every model in `MODELS`; `PRIMARY_PROVIDER_LAST=1` moves the primary to the end. `scripts/check_models.py` reports which model answers text and which calls a tool.
+`MODEL` and `MODEL_FALLBACKS` are still read for the startup check and older `.env` files: `MODEL` is the first of `MODELS`, which with the defaults is `gemini-3.1-flash-lite`, the main Gemini model. The default `MODELS` is `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-3.6-flash`.
+
+Only lowercase API IDs are accepted: `config.is_model_id` keeps letters, digits, dots and hyphens, and `config.valid_models` drops anything else with a warning at startup, because the API answers a display name with a 400 `unexpected model name format`. `build_providers()` applies the same filter, so a display name is never built into a provider. `PRIMARY_PROVIDER_MODEL` is the gateway's own ID and is not filtered.
+
+The chain is every model in `MODELS` in order, then the primary gateway (only when `PRIMARY_PROVIDER_API_KEY` is set). `PRIMARY_PROVIDER_LAST` defaults to `1` so the gateway stays last until `scripts/check_models.py` reports that it can call tools; set it to `0` after that to put the gateway first. A 400 on one entry moves on to the next model without dropping it for the process; 404 is dropped, 429 and 503 cool the model for 60 seconds.
 
 Never commit `.env`. The database is committed on purpose after a refresh.
 
