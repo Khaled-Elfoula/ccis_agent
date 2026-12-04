@@ -10,6 +10,7 @@ from agent.names import (
     name_tokens,
     normalize_name,
     resolve,
+    same_name,
     strip_titles,
 )
 
@@ -173,6 +174,41 @@ def test_sharing_only_the_first_name_finds_nobody():
     result = resolve("محمد الحسين", FACULTY)
     assert result.layer is None
     assert result.rows == []
+
+def test_a_latin_prefix_is_not_the_same_name():
+    """Typing "ahmad" may offer Dr. AlAhmadi as a candidate, never as a match."""
+    assert same_name("ahmad", "ahmadi") is False
+    result = resolve("ahmad", FACULTY)
+    assert result.layer == "fuzzy"
+    assert result.confirmed is False
+
+
+def test_a_ta_marbuta_keeps_a_name_distinct():
+    """نور is not نوره: one letter at the end is a different person."""
+    rows = [
+        {"username": "nour", "name_ar": "نور علي السالم", "name_en": None},
+        {"username": "noura", "name_ar": "نوره علي السالم", "name_en": None},
+    ]
+    result = resolve("نور", rows)
+    assert usernames(result) == ["nour"]
+    assert result.confirmed is True
+
+
+def test_one_trailing_hamza_is_still_the_same_name():
+    """السرا and السراء are one name, so a family name still resolves."""
+    assert same_name("سرا", "سراء") is True
+    assert same_name("سراء", "سرا") is True
+
+
+def test_the_consonant_skeleton_still_bridges_the_scripts():
+    assert same_name("aziz", "azyz") is True
+    assert same_name("sadhan", "sdhan") is True
+
+
+def test_a_single_letter_token_matches_nothing():
+    """A stray initial such as م. must not pull a person into a name query."""
+    rows = [{"username": "m", "name_ar": "م. عبد الملك رحال", "name_en": None}]
+    assert resolve("مها", rows).rows == []
 
 
 def test_an_unknown_name_finds_nobody():

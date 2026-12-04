@@ -3,8 +3,8 @@
 The resolver answers a name in layers, in order:
   L1 exact   - every query token is a token of the person's name, and the query
                has at least two tokens
-  L2 partial - every query token equals, is a prefix of, or shares the consonant
-               skeleton of a token of the name
+  L2 partial - every query token is the same name as a token of the name: equal, one
+               trailing hamza apart, or sharing the consonant skeleton
   L3 fuzzy   - Latin spelling similarity of 85 or more over the transliterated
                names, the usernames and the email local parts
   L4 none    - nothing matched
@@ -248,34 +248,27 @@ class Resolution:
         return self.layer in ("exact", "partial", "override")
 
 
-def _spelling_only(rest: str) -> bool:
-    """True when the rest of a word is only a spelling mark, not another word."""
-    return bool(rest) and all(char in "ءأإآاىةه" for char in rest)
+def same_name(left: str, right: str) -> bool:
+    """True when two folded tokens are the same name.
 
-
-def _contained(query_token: str, tokens: list[str], latin: bool = False) -> bool:
-    """True when a query token is the same word as a name token.
-
-    The comparison accepts an exact token, a spelling-only tail (السرا == السراء)
-    and the same consonant skeleton, which is how a Latin spelling meets an Arabic
-    name (alsadhan == السدحان). A Latin query also matches a prefix of three
-    letters or more (ahmad == ahmadi); an Arabic query does not, so a short Arabic
-    stem never pulls in an unrelated name.
+    The comparison accepts an exact token, one trailing hamza (السرا == السراء) and the
+    same consonant skeleton, which is how a Latin spelling meets an Arabic name
+    (alsadhan == السدحان). A prefix is not the same name, so "abd" does not return every
+    Abdullah, "نور" does not return "نوره", and a ta-marbuta stays a different name.
     """
-    skeleton = _skeleton(query_token)
-    for token in tokens:
-        if query_token == token:
-            return True
-        if latin and len(query_token) >= 3 and token.startswith(query_token):
-            return True
-        if token.startswith(query_token) and _spelling_only(token[len(query_token) :]):
-            return True
-        if query_token.startswith(token) and _spelling_only(query_token[len(token) :]):
-            return True
-        if skeleton and _skeleton(token) == skeleton:
-            if len(skeleton) >= 3 or (len(query_token) >= 4 and len(token) >= 4):
-                return True
-    return False
+    if left == right:
+        return True
+    if left + "ء" == right or right + "ء" == left:
+        return True
+    skeleton = _skeleton(left)
+    if not skeleton or skeleton != _skeleton(right):
+        return False
+    return len(skeleton) >= 3 or (len(left) >= 4 and len(right) >= 4)
+
+
+def _contained(query_token: str, tokens: list[str]) -> bool:
+    """True when a query token is the same name as one of the name's tokens."""
+    return any(same_name(query_token, token) for token in tokens)
 
 
 def _variants(token: str) -> set[str]:
@@ -361,7 +354,7 @@ def resolve(query: str, rows: list[dict], overrides: dict[str, str] | None = Non
     partial = [
         row
         for row, tokens in table
-        if tokens and all(_contained(token, tokens, latin=latin_query) for token in query_tokens)
+        if tokens and all(_contained(token, tokens) for token in query_tokens)
     ]
     if partial:
         return _resolution(partial, "partial")
