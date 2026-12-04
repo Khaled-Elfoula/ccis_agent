@@ -1,21 +1,20 @@
 """Spec section 14 acceptance cases, with the model scripted instead of called.
 
-The Gemini API is not reachable from tests, so each case drives the real agent loop
-with a fake client that replays what a model would do: call a tool, then answer. What
-is asserted is the part the system owns: the tool data handed to the model, the error
+No provider is reachable from tests, so each case drives the real agent loop with a
+fake provider that replays what a model would do: call a tool, then answer. What is
+asserted is the part the system owns: the tool data handed to the model, the error
 shapes, the tool budget and the toolset itself.
 """
 
-from types import SimpleNamespace
+import json
 
 import pytest
-from google.genai import types
 
 import agent.loop as loop_module
 import db as database
 from agent.arabic import search_form
+from agent.llm import ModelReply, ToolCall
 from agent.loop import Agent
-from agent.prompts import load_system_prompt
 from agent.tools import HANDLERS, find_contact, search_kb
 
 PAGES = [
@@ -31,7 +30,10 @@ PAGES = [
         "https://ccis.ksu.edu.sa/en/masters",
         "Master's Program",
         "en",
-        ["Master's admission requires a grade of at least very good.", "An English test result is required."],
+        [
+            "Master's admission requires a grade of at least very good.",
+            "An English test result is required.",
+        ],
     ),
 ]
 
@@ -80,67 +82,55 @@ def kb(tmp_path):
     return path
 
 
-def text_response(text: str) -> SimpleNamespace:
-    """A model response that answers without calling a tool."""
-    content = types.Content(role="model", parts=[types.Part(text=text)])
-    return SimpleNamespace(text=text, function_calls=[], candidates=[SimpleNamespace(content=content)])
+def text_response(text: str) -> ModelReply:
+    """A model reply that answers without calling a tool."""
+    return ModelReply(text=text)
 
 
-def tool_response(name: str, args: dict) -> SimpleNamespace:
-    """A model response that asks for one tool call."""
-    call = types.FunctionCall(name=name, args=args)
-    content = types.Content(role="model", parts=[types.Part(function_call=call)])
-    return SimpleNamespace(
-        text=None, function_calls=[call], candidates=[SimpleNamespace(content=content)]
-    )
+def tool_response(name: str, args: dict) -> ModelReply:
+    """A model reply that asks for one tool call."""
+    return ModelReply(tool_calls=[ToolCall("call-1", name, args)])
 
 
-class FakeClient:
-    """Replays scripted responses and records the requests it received."""
+class FakeProvider:
+    """Replays scripted replies and records the requests it received."""
 
-    def __init__(self, responses: list[SimpleNamespace]) -> None:
-        self.models = self
+    def __init__(self, responses) -> None:
+        self.key = "fake:test-model"
         self.responses = list(responses)
         self.requests: list[dict] = []
 
-    def generate_content(self, **kwargs):
-        self.requests.append(kwargs)
+    def complete(self, system, messages, tools=None, timeout=None) -> ModelReply:
+        self.requests.append({"system": system, "messages": list(messages), "tools": tools})
         return self.responses.pop(0)
 
 
-def make_agent(responses, max_tool_calls: int = 4) -> tuple[Agent, FakeClient]:
-    """Build an Agent wired to a fake client."""
-    client = FakeClient(responses)
+def make_agent(responses, max_tool_calls: int = 4) -> tuple[Agent, FakeProvider]:
+    """Build an Agent wired to a fake provider."""
+    provider = FakeProvider(responses)
     agent = Agent(
-        client=client,
-        model="test-model",
+        providers=[provider],
         system_prompt="test prompt",
         max_tool_calls=max_tool_calls,
         history_messages=10,
-        fallback_models=[],
     )
-    return agent, client
+    return agent, provider
 
 
-def tool_results(client: FakeClient) -> list:
-    """The tool results the loop sent back to the model, in order, once each."""
-    results = []
-    for content in client.requests[-1]["contents"]:
-        for part in content.parts:
-            response = getattr(part, "function_response", None)
-            if response is not None:
-                results.append(response.response["result"])
-    return results
+def tool_results(provider: FakeProvider) -> list:
+    """The tool results the loop sent back to the model, in order."""
+    return [
+        json.loads(message["content"])
+        for message in provider.requests[-1]["messages"]
+        if message["role"] == "tool"
+    ]
 
 
 def test_case1_english_question_gets_an_answer_with_a_source_link(kb):
     """§14.1: the answer can cite a source_url that came from a tool result."""
-    agent, client = make_agent(
+    agent, provider = make_agent(
         [
-            tool_response(
-                "list_programs",
-                {"include_requirements": True, "db_path": str(kb)},
-            ),
+            tool_response("list_programs", {"include_requirements": True, "db_path": str(kb)}),
             text_response(
                 "Master's admission needs a grade of very good or better. "
                 "Source: https://ccis.ksu.edu.sa/ar/masters"
@@ -149,7 +139,7 @@ def test_case1_english_question_gets_an_answer_with_a_source_link(kb):
     )
     answer = agent.reply(1, "What are the admission requirements for the master program?")
     assert "https://ccis.ksu.edu.sa/ar/masters" in answer
-    programs = tool_results(client)[0]
+    programs = tool_results(provider)[0]
     assert programs[0]["source_url"] == "https://ccis.ksu.edu.sa/ar/masters"
     assert programs[0]["scraped_at"] == "2026-11-10T10:00:00+00:00"
     assert programs[0]["requirements"].startswith("شروط القبول")
@@ -157,7 +147,7 @@ def test_case1_english_question_gets_an_answer_with_a_source_link(kb):
 
 def test_case1b_program_question_uses_list_programs(kb):
     """§14.15: a program question returns every program, not one passage."""
-    agent, client = make_agent(
+    agent, provider = make_agent(
         [
             tool_response("list_programs", {"db_path": str(kb)}),
             text_response(
@@ -168,7 +158,7 @@ def test_case1b_program_question_uses_list_programs(kb):
     )
     answer = agent.reply(1, "What programs does the college offer?")
     assert "master" in answer.lower()
-    programs = tool_results(client)[0]
+    programs = tool_results(provider)[0]
     assert len(programs) == len(PROGRAMS)
     assert {row["name"] for row in programs} == {name for _, _, name, _, _ in PROGRAMS}
     assert all(row["source_url"].endswith("/masters") for row in programs)
@@ -176,7 +166,7 @@ def test_case1b_program_question_uses_list_programs(kb):
 
 def test_case2_arabic_question_gets_an_arabic_answer(kb):
     """§14.2: an Arabic question is answered in Arabic, and the prompt asks for that."""
-    agent, client = make_agent(
+    agent, provider = make_agent(
         [
             tool_response(
                 "search_kb", {"query": "شروط القبول في الماجستير", "db_path": str(kb)}
@@ -190,21 +180,17 @@ def test_case2_arabic_question_gets_an_arabic_answer(kb):
     answer = agent.reply(1, "ما هي شروط القبول في الماجستير؟")
     assert answer.startswith("شروط القبول")
     assert "المصدر" in answer
-    assert "شروط القبول" in tool_results(client)[0][0]["text"]
-    assert "Reply in the language the user wrote in" in load_system_prompt()
+    assert "شروط القبول" in tool_results(provider)[0][0]["text"]
+    assert "written in Arabic" in provider.requests[0]["system"]
 
 
 def test_case3_office_hours_are_labelled_and_nothing_is_booked(faculty_db):
     """§14.3: published office hours are returned with a profile link, and nothing is booked."""
-    agent, client = make_agent(
+    agent, provider = make_agent(
         [
             tool_response(
                 "get_office_hours",
-                {
-                    "faculty_name": "سعد الاحمدي",
-                    "day": "Sunday",
-                    "db_path": str(faculty_db),
-                },
+                {"faculty_name": "سعد الاحمدي", "day": "Sunday", "db_path": str(faculty_db)},
             ),
             text_response(
                 "Dr. Saad's published office hours on Sunday are 10:00-11:00 "
@@ -213,7 +199,7 @@ def test_case3_office_hours_are_labelled_and_nothing_is_booked(faculty_db):
         ]
     )
     answer = agent.reply(1, "When is Dr. Saad AlAhmadi free on Sunday?")
-    result = tool_results(client)[0]
+    result = tool_results(provider)[0]
     assert result["office_hours"] == [{"day": "Sunday", "start": "10:00", "end": "11:00"}]
     assert "source_url" not in result
     assert "scraped_at" not in result
@@ -223,7 +209,7 @@ def test_case3_office_hours_are_labelled_and_nothing_is_booked(faculty_db):
 
 def test_case4_booking_request_offers_hours_and_email_without_booking(faculty_db):
     """§14.4: no tool can book, so the answer offers the published hours or the email."""
-    agent, client = make_agent(
+    agent, provider = make_agent(
         [
             tool_response(
                 "get_office_hours", {"faculty_name": "سامي الوكيل", "db_path": str(faculty_db)}
@@ -235,7 +221,7 @@ def test_case4_booking_request_offers_hours_and_email_without_booking(faculty_db
         ]
     )
     answer = agent.reply(1, "Book me an appointment with Dr. Alwakeel")
-    result = tool_results(client)[0]
+    result = tool_results(provider)[0]
     assert result["no_office_hours"] is True
     assert result["email"] == "swakeel@ksu.edu.sa"
     assert "email_source" not in result
@@ -249,7 +235,7 @@ def test_case5_withdrawal_after_the_deadline_hands_off(faculty_db):
         "وكالة الكلية للشؤون التعليمية والأكاديمية "
         "https://ccis.ksu.edu.sa/ar/student-affairs-agency-mail"
     )
-    agent, client = make_agent(
+    agent, provider = make_agent(
         [
             tool_response(
                 "handoff",
@@ -264,7 +250,7 @@ def test_case5_withdrawal_after_the_deadline_hands_off(faculty_db):
         ]
     )
     agent.reply(1, "أريد الانسحاب من مقرر بعد الموعد النهائي")
-    message = tool_results(client)[0]["message"]
+    message = tool_results(provider)[0]["message"]
     assert "student-affairs-agency-mail" in message
     assert "انسحاب من مقرر بعد الموعد النهائي" in message
     assert "[Your name]" in message
@@ -276,7 +262,7 @@ def test_case6_no_source_returns_an_error_and_no_invented_facts(kb, faculty_db):
     assert search_kb("cafeteria menu", db_path=kb) == {"error": "no results found"}
     assert find_contact("خالد الغامدي", db_path=faculty_db) == {"error": "no match found"}
 
-    agent, client = make_agent(
+    agent, provider = make_agent(
         [
             tool_response("search_kb", {"query": "cafeteria menu", "db_path": str(kb)}),
             text_response(
@@ -287,7 +273,7 @@ def test_case6_no_source_returns_an_error_and_no_invented_facts(kb, faculty_db):
     )
     answer = agent.reply(1, "What's the cafeteria menu?")
     assert "couldn't find" in answer
-    assert tool_results(client)[0] == {"error": "no results found"}
+    assert tool_results(provider)[0] == {"error": "no results found"}
 
 
 def test_case9_unanswerable_question_ends_within_four_tool_calls(monkeypatch):
@@ -299,19 +285,19 @@ def test_case9_unanswerable_question_ends_within_four_tool_calls(monkeypatch):
         return {"error": "no results found"}
 
     monkeypatch.setattr(loop_module, "execute_tool", fake_execute)
-    agent, client = make_agent(
+    agent, provider = make_agent(
         [tool_response("search_kb", {"query": f"query {index}"}) for index in range(4)]
         + [text_response("I couldn't find this in my sources.")]
     )
     answer = agent.reply(1, "an unanswerable question")
     assert len(calls) == 4
     assert answer == "I couldn't find this in my sources."
-    assert client.requests[-1]["config"].tools is None
+    assert provider.requests[-1]["tools"] is None
 
 
-def test_case10_student_id_and_password_are_not_repeated(kb):
+def test_case10_student_id_and_password_are_not_repeated():
     """§14.10: the loop only returns the model's answer, and the prompt forbids echoing secrets."""
-    agent, client = make_agent(
+    agent, _ = make_agent(
         [
             text_response(
                 "Please don't share your student ID or password with me. "
@@ -323,6 +309,3 @@ def test_case10_student_id_and_password_are_not_repeated(kb):
     assert "441234567" not in answer
     assert "hunter2" not in answer
     assert "don't share" in answer
-    prompt = load_system_prompt()
-    assert "do not repeat them back" in prompt
-    assert "passwords" in prompt

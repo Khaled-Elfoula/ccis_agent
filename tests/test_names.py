@@ -1,15 +1,15 @@
-"""Tests for Arabic name normalization and faculty matching (spec.md section 8)."""
+"""Tests for Arabic name normalization and the layered resolver (spec.md section 8)."""
 
 import json
 
 from agent.names import (
-    CANDIDATE_FLOOR,
-    MAX_CANDIDATES,
+    DISPLAY_CAP,
+    THRESHOLD,
     load_overrides,
-    match_faculty,
     match_tokens,
     name_tokens,
     normalize_name,
+    resolve,
     strip_titles,
 )
 
@@ -26,6 +26,10 @@ FACULTY = [
     {"username": "swakeel", "name_ar": "سامي بن صالح الوكيل", "name_en": "Sami Alwakeel"},
     {"username": "sharbi", "name_ar": "سامي الحربي", "name_en": "Sami AlHarbi"},
 ]
+
+
+def usernames(resolution):
+    return [row["username"] for row in resolution.rows]
 
 
 def test_normalize_strips_titles_tashkeel_and_alef_variants():
@@ -76,107 +80,141 @@ def test_folding_keeps_saud_distinct_from_saad():
     assert match_tokens("Saud") != match_tokens("Saad")
 
 
-def test_accepts_an_exact_name():
-    match = match_faculty("عادل خليفة سوداني", FACULTY)
-    assert match.accepted["username"] == "asoudani"
-    assert match.candidates == []
+def test_the_exact_layer_accepts_a_full_name():
+    result = resolve("عادل خليفة سوداني", FACULTY)
+    assert result.layer == "exact"
+    assert result.confirmed is True
+    assert result.ambiguous is False
+    assert usernames(result) == ["asoudani"]
 
 
-def test_accepts_a_name_without_the_middle_name():
-    match = match_faculty("سعد الاحمدي", FACULTY)
-    assert match.accepted["username"] == "salahmadi"
+def test_the_exact_layer_accepts_a_name_without_the_middle_name():
+    result = resolve("سعد الاحمدي", FACULTY)
+    assert result.layer == "exact"
+    assert usernames(result) == ["salahmadi"]
 
 
-def test_accepts_a_misspelled_name_with_different_letters():
-    match = match_faculty("سعد عبدالله الاحمدى", FACULTY)
-    assert match.accepted["username"] == "salahmadi"
+def test_the_exact_layer_accepts_a_misspelled_final_letter():
+    result = resolve("سعد عبدالله الاحمدى", FACULTY)
+    assert result.layer == "exact"
+    assert usernames(result) == ["salahmadi"]
 
 
-def test_accepts_an_english_name():
-    match = match_faculty("Saad AlAhmadi", FACULTY)
-    assert match.accepted["username"] == "salahmadi"
+def test_the_exact_layer_accepts_an_english_name():
+    result = resolve("Saad AlAhmadi", FACULTY)
+    assert result.layer == "exact"
+    assert usernames(result) == ["salahmadi"]
 
 
-def test_short_english_name_with_hyphen_resolves_to_the_right_person():
+def test_the_short_english_name_resolves_to_the_right_person():
     """The demo case: "Dr. Saad Al-Ahmadi" must never land on somebody else."""
-    match = match_faculty("Dr. Saad Al-Ahmadi", FACULTY)
-    best = match.accepted or match.candidates[0]
-    assert best["username"] == "salahmadi"
-    assert {row["username"] for row in match.candidates} <= {"salahmadi"}
+    result = resolve("Dr. Saad Al-Ahmadi", FACULTY)
+    assert result.layer == "exact"
+    assert usernames(result) == ["salahmadi"]
 
 
 def test_both_wakeel_spellings_resolve_to_the_same_person():
     for query in ("Sami Alwakeel", "Sami Al-Wakeel", "Dr. Sami Al Wakeel"):
-        match = match_faculty(query, FACULTY)
-        assert match.accepted["username"] == "swakeel"
-        assert match.candidates == []
+        result = resolve(query, FACULTY)
+        assert usernames(result) == ["swakeel"]
+        assert result.ambiguous is False
 
 
-def test_a_heavier_misspelling_returns_candidates_instead_of_guessing():
-    match = match_faculty("سعد عبد اللة الاحمدي", FACULTY)
-    assert match.accepted is None
-    assert match.candidates[0]["username"] == "salahmadi"
+def test_an_english_misspelling_still_reaches_the_exact_layer():
+    result = resolve("Saad Al-Ahmdi", FACULTY)
+    assert result.layer == "exact"
+    assert usernames(result) == ["salahmadi"]
 
 
-def test_ambiguous_name_returns_candidates():
-    match = match_faculty("محمد السالم", FACULTY)
-    assert match.accepted is None
-    assert {row["username"] for row in match.candidates} == {"msalem", "msalem2"}
+def test_the_partial_layer_returns_every_person_sharing_the_family_name():
+    result = resolve("السالم", FACULTY)
+    assert result.layer == "partial"
+    assert result.total == 2
+    assert result.ambiguous is True
+    assert usernames(result) == ["msalem2", "msalem"]
 
 
-def test_ambiguous_short_name_returns_multiple_candidates():
-    match = match_faculty("Sami", FACULTY)
-    assert match.accepted is None
-    assert {row["username"] for row in match.candidates} == {"swakeel", "sharbi"}
+def test_the_partial_layer_keeps_a_single_family_name_confirmed():
+    result = resolve("الاحمدي", FACULTY)
+    assert result.layer == "partial"
+    assert result.confirmed is True
+    assert result.ambiguous is False
 
 
-def test_a_below_threshold_match_is_a_candidate_not_an_answer():
-    """Saud shares only the family name with Saad: ask, do not answer."""
-    match = match_faculty("Saud AlAhmadi", FACULTY)
-    assert match.accepted is None
-    assert [row["username"] for row in match.candidates] == ["salahmadi"]
+def test_an_ambiguous_full_name_returns_every_match_not_one():
+    result = resolve("محمد السالم", FACULTY)
+    assert result.total == 2
+    assert result.ambiguous is True
+    assert set(usernames(result)) == {"msalem", "msalem2"}
 
 
-def test_candidates_are_capped():
-    match = match_faculty("سعد", FACULTY)
-    assert match.accepted is None
-    assert len(match.candidates) <= MAX_CANDIDATES
+def test_an_ambiguous_first_name_returns_every_match():
+    result = resolve("Sami", FACULTY)
+    assert result.ambiguous is True
+    assert set(usernames(result)) == {"swakeel", "sharbi"}
 
 
-def test_first_name_only_is_not_enough():
-    match = match_faculty("سعد", FACULTY)
-    assert match.accepted is None
-    assert match.candidates
+def test_a_first_name_alone_is_never_confirmed_as_one_person():
+    result = resolve("سعد", FACULTY)
+    assert result.ambiguous is True
+    assert result.total == 2
 
 
-def test_a_misspelled_family_name_is_a_candidate_not_a_match():
-    match = match_faculty("Saad Al-Ahmdi", FACULTY)
-    assert match.accepted is None
-    assert match.candidates[0]["username"] == "salahmadi"
+def test_the_fuzzy_layer_is_flagged_as_not_confirmed():
+    """Saud shares only the family name with Saad: offer it, never confirm it."""
+    result = resolve("Saud AlAhmadi", FACULTY)
+    assert result.layer == "fuzzy"
+    assert result.confirmed is False
+    assert usernames(result) == ["salahmadi"]
 
 
-def test_a_different_family_name_is_not_a_candidate():
-    """Sharing only the first name must not put a stranger in front of the user."""
-    match = match_faculty("محمد الحسين", FACULTY)
-    assert match.accepted is None
-    assert match.candidates == []
+def test_sharing_only_the_first_name_finds_nobody():
+    """A stranger must not be offered just because the first name matches."""
+    result = resolve("محمد الحسين", FACULTY)
+    assert result.layer is None
+    assert result.rows == []
 
 
-def test_unknown_name_finds_nothing():
-    match = match_faculty("خالد الغامدي", FACULTY)
-    assert match.accepted is None
-    assert match.candidates == []
+def test_an_unknown_name_finds_nobody():
+    result = resolve("خالد الغامدي", FACULTY)
+    assert result.layer is None
+    assert result.rows == []
+    assert result.confirmed is False
 
 
-def test_nonsense_name_finds_nothing():
-    match = match_faculty("zzz qqq", FACULTY)
-    assert match.accepted is None
-    assert match.candidates == []
-    assert CANDIDATE_FLOOR == 50.0
+def test_nonsense_finds_nobody():
+    result = resolve("zzz qqq", FACULTY)
+    assert result.layer is None
+    assert result.rows == []
+    assert THRESHOLD == 85.0
 
 
-def test_empty_query_finds_nothing():
-    assert match_faculty("   ", FACULTY).accepted is None
+def test_an_empty_query_finds_nobody():
+    assert resolve("   ", FACULTY).layer is None
+    assert resolve("   ", FACULTY).rows == []
+
+
+def test_the_full_count_survives_the_display_cap():
+    rows = [
+        {"username": f"u{index:02d}", "name_ar": f"محمد {index} السدحان", "name_en": None}
+        for index in range(25)
+    ]
+    result = resolve("السدحان", rows)
+    assert result.total == 25
+    assert result.ambiguous is True
+    assert len(result.rows) == DISPLAY_CAP == 20
+
+
+def test_an_override_wins_over_every_layer():
+    result = resolve("السدحان", FACULTY, {"السدحان": "swakeel"})
+    assert result.layer == "override"
+    assert result.confirmed is True
+    assert usernames(result) == ["swakeel"]
+
+
+def test_an_override_for_a_missing_username_falls_through():
+    result = resolve("السدحان", FACULTY, {"السدحان": "nobody"})
+    assert result.layer != "override"
 
 
 def test_overrides_file_is_read_and_normalized(tmp_path):

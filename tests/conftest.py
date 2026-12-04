@@ -9,6 +9,24 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+# pytest's tmpdir teardown resolves the "<name>current" junctions it creates, and on
+# this Windows setup Path.resolve() raises WinError 448 on them. Skip the ones that
+# cannot be resolved instead of crashing the whole session at exit.
+def _cleanup_dead_symlinks(root):
+    for path in root.iterdir():
+        try:
+            if path.is_symlink() and not path.resolve().exists():
+                path.unlink()
+        except OSError:
+            continue
+
+
+import _pytest.pathlib as _pytest_pathlib  # noqa: E402
+import _pytest.tmpdir as _pytest_tmpdir  # noqa: E402
+
+_pytest_pathlib.cleanup_dead_symlinks = _cleanup_dead_symlinks
+_pytest_tmpdir.cleanup_dead_symlinks = _cleanup_dead_symlinks
+
 import agent.tools as tools_module  # noqa: E402
 import db as database  # noqa: E402
 

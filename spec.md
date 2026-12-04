@@ -42,16 +42,24 @@ Web pages ─► scrapers/ ─► clean + normalize ─► SQLite (FTS5)
                                                   ▲
 Telegram ─► bot/telegram.py ─► agent/loop.py ─► agent/tools.py
   user   ◄──────────────────── reply ◄─────────────┘
+                                   │
+                              agent/llm/ (providers)
+                        primary gateway ─► Gemini fallbacks
 ```
 
 - **Channel adapter** (`bot/`): receives text, passes `(chat_id, text)` to the agent, sends back the reply. No business logic.
-- **Agent loop** (`agent/loop.py`): calls the model with the system prompt block from `agent.md` and the tool list, runs requested tools, stops per the stop rules.
+- **Agent loop** (`agent/loop.py`): renders the system prompt block from `agent.md` with today's date and the term context, then walks the provider chain, runs requested tools, stops per the stop rules.
+- **Providers** (`agent/llm/`): one neutral tool and message shape (`types.py`, `specs.py`), converted per provider (`gemini.py`, `openai.py`). The model vendor is a setting, not a fact in the loop.
 - **Tools** (`agent/tools.py`): read from SQLite only. Nothing is scraped while a user waits.
+- **Answer guards** (`agent/answer.py`): clean the final text and drop an invented link, an unknown email or a hidden ambiguity before the user sees it.
+- **Term context** (`agent/terms.py`): where today sits in the academic year, computed from the stored calendar rows.
 - **Scrapers** (`scrapers/`): one module per source, writing normalized rows to SQLite. They run by hand (`python -m scrapers.run --all`), then the refreshed database is committed. The bot has no in-process scheduler.
 
 ## 5. Stack
 
-Python 3.11+, `python-telegram-bot` (long polling), Google Gemini API through the `google-genai` Python SDK with function calling (main model in `MODEL`, ordered fallbacks in `MODEL_FALLBACKS`; pick current Flash-class names from Google AI Studio), `httpx` + `BeautifulSoup`, `rapidfuzz` (name matching), SQLite with FTS5, `python-dotenv`, `pytest`.
+Python 3.11+, `python-telegram-bot` (long polling), an OpenAI-compatible primary gateway (`PRIMARY_PROVIDER_*`, any gateway that speaks `/chat/completions`) and Google Gemini through the `google-genai` SDK as the fallbacks (`MODELS`; pick current Flash-class names from Google AI Studio), `httpx` + `BeautifulSoup`, `rapidfuzz` (name matching), SQLite with FTS5, `python-dotenv`, `pytest`.
+
+Tool definitions are written once as provider-neutral JSON Schema in `agent/llm/specs.py`, so adding a provider never means rewriting the tools.
 
 ## 6. Project layout
 
@@ -65,10 +73,18 @@ ccis-agent/
 ├── main.py                  # starts the Telegram bot and the Render health server
 ├── bot/telegram.py
 ├── agent/
-│   ├── loop.py
-│   ├── tools.py
-│   ├── prompts.py           # extracts the marked block from agent.md, fills {today}
-│   ├── names.py             # Arabic-aware name matching
+│   ├── loop.py              # one turn: provider chain, tool loop, stop rules
+│   ├── tools.py             # the tool handlers, reading SQLite only
+│   ├── llm/
+│   │   ├── types.py         # neutral ToolSpec, ToolCall, ModelReply, messages
+│   │   ├── specs.py         # every tool definition, written once as JSON Schema
+│   │   ├── gemini.py        # google-genai provider
+│   │   └── openai.py        # OpenAI-compatible gateway provider
+│   ├── prompts.py           # extracts the marked block, fills {today} and {term_context}
+│   ├── terms.py             # the academic term in progress, computed from the calendar
+│   ├── answer.py            # answer guards: links, emails, hidden ambiguity
+│   ├── names.py             # the layered Arabic-aware name resolver
+│   ├── clock.py             # one clock, in Riyadh time
 │   └── arabic.py            # normalization helpers
 ├── scrapers/
 │   ├── base.py              # fetch, robots.txt, rate limit, cache
@@ -87,14 +103,23 @@ ccis-agent/
 │   └── name_overrides.json
 ├── scripts/
 │   ├── prepare_deploy.py    # checkpoint the DB, print its size and the git commands
-│   └── report_*.py          # data reports
+│   ├── resume_profiles.py   # resume a paused profile refresh
+│   ├── check_models.py      # ask each model in the chain for text and for a tool call
+│   └── behavior_check.py    # offline checks: prompt, terms, tools, guards
 └── tests/
-    ├── test_tools.py
+    ├── test_tools.py        # the tool handlers and their result shapes
     ├── test_calendar.py
     ├── test_deadlines.py
     ├── test_catalog.py
     ├── test_arabic.py
-    ├── test_names.py
+    ├── test_names.py        # the name resolver's layers
+    ├── test_terms.py        # the term context computed from the calendar
+    ├── test_providers.py    # the neutral types and both providers
+    ├── test_loop.py         # the loop against scripted providers
+    ├── test_answer.py       # the answer guards
+    ├── test_prompts.py
+    ├── test_behavior_check.py
+    ├── test_check_models.py
     ├── test_hardening.py
     └── test_acceptance.py
 ```
@@ -210,21 +235,29 @@ All tools return JSON. `search_kb`, `get_calendar`, `find_course` and `list_prog
 | `get_calendar` | `topic?: str`, `term?: str`, `upcoming_only?: bool` | `[{title, term, academic_year, kind, start_date, end_date, weekdays, date_hijri, note, status, days_left_until_end?, days_until_start?, source_url, scraped_at}]`, from `calendar_events` and `academic_deadlines` together |
 | `find_course` | `query: str`, `level?: "bachelor"\|"graduate"` | one exact code: `{code, code_display, name, level, hours{credit, lecture, lab, tutorial, text}, prerequisites{text, codes, min_credit_hours}, corequisites{text, codes}, description, unlocks[], source_url, scraped_at}`; several matches: `[{code, name, credit_hours, description, source_url, scraped_at}]` (max 5) |
 | `list_courses` | `level?: "bachelor"\|"graduate"` | `[{code, name, credit_hours, level}]` |
-| `find_contact` | `person_or_role: str` | `[{name, rank, department, building, room, email, profile_url}]` |
-| `get_office_hours` | `faculty_name: str`, `day?: str` | `{faculty: {name, rank, department, building, room, email, profile_url}, office_hours: [{day, start, end}]}`; or `{no_office_hours: true, faculty, email, office, profile_url}`; or `{status: "candidates, not confirmed", ...}` when the name is ambiguous |
+| `find_contact` | `person_or_role: str` | `{matches: [{name, rank, department, building, room, email, profile_url}], match_count, ambiguous, confirmed, layer}`, plus `displayed` and `note` when the list is capped at 20, plus `status: "candidates, not confirmed"` and `message` when the name is not confirmed |
+| `get_office_hours` | `faculty_name: str`, `day?: str` | `{faculty: {name, rank, department, building, room, email, profile_url}, office_hours: [{day, start, end}]}`; or `{no_office_hours: true, faculty, email, office, profile_url}`; or `{matches, match_count, ambiguous, confirmed, layer}` with no hours when the name is ambiguous or only a fuzzy match, so the agent lists the names and asks which one |
 | `draft_email` | `to: str`, `case_summary: str`, `lang: "ar"\|"en"` | `{subject, body}` with `[Your name]`, `[Your ID]` placeholders |
 | `handoff` | `reason: str`, `contact: str`, `lang: "ar"\|"en"` | `{message}` containing reason, contact and template |
 
 **Faculty identity.** The join key is the `username` in the faculty profile URL. CCIS list pages link to profiles in several shapes (`fac.ksu.edu.sa/<u>`, `faculty.ksu.edu.sa/ar/<u>`, `.../en/<u>`, `.../ar/<u>/cv/123`); extract it with `(?:fac|faculty)\.ksu\.edu\.sa/(?:(?:ar|en)/)?([A-Za-z0-9_.-]+)`.
 
-**Name matching** (CCIS names are not always accurate). Normalize both sides: remove titles (د. / أ.د. / أ. / Dr / Prof), tashkeel, articles, and unify alef/ya/ta-marbuta. Score with `rapidfuzz.fuzz.token_set_ratio`. Accept automatically only if the score is >= 85 **and** the first and last name tokens both match **and** the runner-up is at least 5 points lower. Below 50 nothing matches. In between, return up to 3 `candidates` marked "candidates, not confirmed" and let the agent ask the user to pick. `data/name_overrides.json` (`{"name": "username"}`) always wins.
+**Name matching** (CCIS names are not always accurate). `agent/names.py` resolves a query in layers, in order, and returns `Resolution(rows, layer, total)` with `ambiguous` (`total > 1`) and `confirmed` (`exact`, `partial` and `override` only):
+- `exact` — every query token is a token of the name and the query has at least two tokens.
+- `partial` — every query token equals, is a prefix of, or shares the consonant skeleton of a name token. A single-token query runs this layer over everyone, so a family name returns everyone who shares it.
+- `fuzzy` — Latin spelling similarity of 85 or more (`rapidfuzz.fuzz.ratio` over the token, its undoubled form and its consonant skeleton) across the transliterated Arabic name, `name_en`, the username and the email local part. Always unconfirmed.
+- `override` — `data/name_overrides.json` (`{"name": "username"}`) always wins.
+
+Normalization removes titles (د. / أ.د. / أ. / Dr / Prof), tashkeel, joiner characters, articles (`Al-`, `الأ`) and name separators (`bin`, `بن`), and folds known transliteration variants (`Mohammed`/`Muhammad`, `Ahmed`/`Ahmad`, `Abdul Rahman`/`Abdulrahman`). No layer picks one person out of several, and the display list is capped at 20 rows while `total` keeps the full count.
 
 **Office hours** (read-only, never books):
 1. If the faculty member has rows in `office_hours`, return them, optionally filtered to one day, without `source_url` or `scraped_at`. Rows whose times cannot be read (bad `HH:MM`, or end not after start) are not reported; `unreadable_rows` counts them.
 2. If the person has no rows, return `{"no_office_hours": true}` with their email, office and `profile_url`, so the agent can suggest writing to them.
 3. Nothing is estimated from a timetable, and no free time is computed.
 
-**Calendar and academic deadlines.** `get_calendar` is one tool over two tables: `calendar_events` (single dates) and `academic_deadlines` (start and end windows). It returns one shape for both and filters by topic and term with the same Arabic normalization as search (so `الحذف` matches `حذف`, and `الفصل الأول` matches the full term name). `TOPIC_SYNONYMS` in `agent/tools.py` maps what students say to the rows they mean: a course withdrawal (`اعتذار`, `انسحاب من مقرر`, `حذف مقرر`) reaches `الاعتذار عن مقرر دراسي` and `الحذف والإضافة`; `انسحاب من الجامعة` reaches `الانسحاب من الجامعة`; and a bare "withdraw" reaches both, because they are different movements. `status` (`past` | `open_now` | `upcoming`), `days_left_until_end` and `days_until_start` are computed in code; the model never does date arithmetic. A row with no date (the make-up exam request) has `status: null` and its text in `note`. If nothing matches, the tool returns an error and the agent says the date is not on the university calendar. Results are capped at 8, open rows first.
+**Calendar and academic deadlines.** `get_calendar` is one tool over two tables: `calendar_events` (single dates) and `academic_deadlines` (start and end windows). It returns one shape for both and filters by topic and term with the same Arabic normalization as search (so `الحذف` matches `حذف`, and `الفصل الأول` matches the full term name). `TOPIC_SYNONYMS` in `agent/tools.py` maps what students say to the rows they mean: a course withdrawal (`اعتذار`, `انسحاب من مقرر`, `حذف مقرر`) reaches `الاعتذار عن مقرر دراسي` and `الحذف والإضافة`; `انسحاب من الجامعة` reaches `الانسحاب من الجامعة`; and a bare "withdraw" reaches both, because they are different movements. `status` (`past` | `open_now` | `upcoming`), `days_left_until_end` and `days_until_start` are computed in code; the model never does date arithmetic. A row with no date (the make-up exam request) has `status: null` and its text in `note`. If nothing matches, the tool returns an error and the agent says the date is not on the university calendar. Results are capped at `CALENDAR_LIMIT` (20), current-term rows first.
+
+**Term context.** `agent/terms.py` reads the same two tables and works out, in code, where today sits in the academic year: the academic year, the term in progress (`first`, `second`, `summer`), its phase (`before_classes`, `classes`, `final_exams`, `break`), the next key date, the next term (including the next academic year's first day), and whether the stored calendar ends before today. `context_line()` is the `{term_context}` value of the prompt; it is one line, and it is empty when the calendar cannot be read so the prompt still renders.
 
 **Courses.** `find_course` reads a code written in any order or script (`هاب312`, `312 هاب`, `هاب ٣١٢`, `hab 312`) or words from a name or description, and `list_courses` lists the catalog by level. One exact code returns the full record, with `unlocks` (the courses that list this code as a prerequisite) computed at query time. A null `name` means the catalog lists none: the agent says so and gives the description rather than inventing a name.
 
@@ -236,20 +269,28 @@ All tools return JSON. `search_kb`, `get_calendar`, `find_course` and `list_prog
 
 ```
 history = last N messages for this chat_id (in memory, N = 10)
-steps = 0
-loop:
-    response = model(system=system_prompt, tools=TOOLS, messages=history)
-    if response has no tool calls: return response text
-    if steps >= MAX_TOOL_CALLS (4): force a final answer or hand-off
-    for each tool call: run it, append result to history
-    steps += 1
+system = agent.md block, with {today} and {term_context} rendered
+deadline = now + 75 seconds
+for pass in (1, 2):
+    for provider in chain (not dropped, not cooling down):
+        try one turn on that provider
+        if it raises ProviderError: record the failure and move on
+    pause 3 seconds between the two passes
+return one short bilingual apology if every provider failed
+
+one turn on one provider:
+    response = provider.complete(system, history, TOOL_SPECS, timeout=20s)
+    if response has tool calls: append them, run each tool, append each result
+    if MAX_TOOL_CALLS (4) reached or nothing new ran: ask for a final answer without tools
+    if response has text: return it
 ```
 
 - Stop rules and behavior come from the system prompt block in `agent.md`. Only that block is sent to the model, never the rest of `agent.md` or `spec.md`.
-- Repeat guard: reject a call with identical tool and arguments to an earlier one in the same turn.
+- Repeat guard: a call with the same tool and arguments as an earlier one in the same turn is answered with `{"error": "repeated call ignored"}` instead of running again.
 - Tool results are wrapped as data. Scraped text is never treated as instructions.
-- Per-chat history is in memory only and cleared on restart or `/reset`.
-- Model fallback: the main model is retried once on a transient error, then each model in `MODEL_FALLBACKS` is tried once, in the order listed.
+- Per-chat history is in memory only, keeps `HISTORY_MESSAGES` messages, and is cleared on restart or `/reset`.
+- Provider fallback: the chain is walked once, then once more after a short pause, inside a 75-second budget per turn. A `404` drops that model for the process; a `429` or `503` cools it for 60 seconds. A reply in a script other than Arabic or Latin is treated as a failed turn.
+- Answer guards, in order: `guard_ambiguity` (an ambiguous name result becomes the full list and "which one do you mean?"), `guard_emails` (an address no tool returned becomes "I don't have that email."), `clean_answer` (markdown stripped, invented URLs removed).
 
 ## 10. Telegram behavior
 
@@ -260,7 +301,7 @@ loop:
 - Replies are plain text, split if longer than 4000 characters.
 - Non-text messages: reply that only text is supported.
 - Basic rate limit: 10 messages per minute per chat.
-- If every model fails (the main one and each fallback in `MODEL_FALLBACKS`), reply with one short bilingual apology.
+- If every provider in the chain fails, reply with one short bilingual apology.
 
 ## 11. Scraping rules
 
@@ -308,14 +349,19 @@ Allowed hosts: `ccis.ksu.edu.sa`, `cs.ksu.edu.sa`, `fac.ksu.edu.sa`, `faculty.ks
 `.env`:
 ```
 TELEGRAM_BOT_TOKEN=
-GEMINI_API_KEY=
-MODEL=            # a current Gemini Flash-class model name from Google AI Studio
-MODEL_FALLBACKS=   # comma-separated, tried in order
+GEMINI_API_KEY=               # the Gemini fallbacks
+MODELS=                       # comma-separated Gemini models, tried in order
+PRIMARY_PROVIDER_BASE_URL=    # default https://ai-gateway.seai-x.com/inference/v1
+PRIMARY_PROVIDER_MODEL=       # default DeepSeek-V4.1-Flash
+PRIMARY_PROVIDER_API_KEY=      # when set, the primary gateway leads the chain
+PRIMARY_PROVIDER_LAST=        # 1 puts the primary after the Gemini models
 MAX_TOOL_CALLS=4
 HISTORY_MESSAGES=10
 STALE_AFTER_DAYS=30
-DB_PATH=          # optional; defaults to db/ccis.sqlite
+DB_PATH=                      # optional; defaults to db/ccis.sqlite
 ```
+
+`MODEL` and `MODEL_FALLBACKS` are still read for the startup check and older `.env` files: `MODEL` is the primary model when it has a key, else the first of `MODELS`. The chain is the primary gateway first (only when `PRIMARY_PROVIDER_API_KEY` is set), then every model in `MODELS`; `PRIMARY_PROVIDER_LAST=1` moves the primary to the end. `scripts/check_models.py` reports which model answers text and which calls a tool.
 
 Never commit `.env`. The database is committed on purpose after a refresh.
 
@@ -331,7 +377,7 @@ Never commit `.env`. The database is committed on purpose after a refresh.
 | M5.1 | Deadlines + course catalog | `get_calendar` also answers academic movements from `academic_deadlines` with a code-computed status; `find_course` and `list_courses` answer from `courses`; both pages are saved as fixtures and parsed in tests |
 | M6 | Faculty identity + office hours | Faculty list + profile scrapers fill `faculty` and `office_hours`; names match with `rapidfuzz`; `get_office_hours` returns the published rows or says there are none |
 | M6.1 | Degree programmes | The three program pages fill `programs`; `list_programs` returns every bachelor, master and PhD programme by level and department, with admission conditions on request |
-| M7 | Hand-off + templates | Petition-type request returns reason, contact and ar/en template |
+| M6.2 | Provider layer + term context | Tools and messages are written once as provider-neutral types; the primary gateway leads the chain and the Gemini models follow; `{term_context}` puts the academic term in the prompt; `scripts/check_models.py` and `scripts/behavior_check.py` report the chain and the offline behavior |
 | M8 | Hardening + deploy | Failures keep old data; stale results are flagged; rate limit works; `scrapers.run --all` refreshes and prints counts; `scripts/prepare_deploy.py` prepares the database |
 | M9 | Eval pass | All acceptance tests below pass |
 
@@ -354,6 +400,10 @@ Each slice is committed separately and tested before the next one starts.
 13. "Can I still drop a course?" gives the status first ("open now until Saturday 28 November 2026") from the tool, and a bare "withdraw" is answered as two different things: a course withdrawal and a withdrawal from the university.
 14. "What are the hours of هاب٤٤٤?" answers 2 credit hours, 0 lecture, 4 lab and 1 tutorial, with no date arithmetic and no invented name for هاب٣١٤.
 15. "What programs does the college offer?" returns every programme in `programs`, grouped by degree and department, not just one.
+16. A fuzzy single match comes back `confirmed: false`; the agent lists the close names and asks which one, and gives no office hours or email for it.
+17. The prompt carries the academic term for today (term, phase, next key date), and no date after the stored calendar's last day is stated.
+18. When the leading model fails, the next one in the chain answers the same turn.
+19. A model that cannot call tools still answers a plain question; the chain falls through to one that can.
 
 ## 15. Risks and open questions
 

@@ -4,6 +4,7 @@ import re
 from urllib.parse import urlsplit
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 MARKDOWN_LINK = re.compile(r"\[([^\]]+)\]\(\s*(https?://[^)\s]+)\s*\)")
 HEADING = re.compile(r"(?m)^#{1,6}\s*")
 BULLET = re.compile(r"(?m)^\s*[*+]\s+")
@@ -15,7 +16,12 @@ SOURCE_ONLY = re.compile(r"(?im)^\s*(?:source|المصدر)\s*:\s*$")
 CONJUNCTION_END = re.compile(r"(?im)\s+(?:أو|or)\s*$")
 SPACE_BEFORE_PUNCT = re.compile(r" +([.,;:!?،؛])")
 EXTRA_BLANKS = re.compile(r"\n{3,}")
+BOUNDARY = re.compile(r"(?<=[.!?؟])\s+")
 TRAILING_URL_PUNCT = ".,;:!?)]}>'\""
+NO_EMAIL = {
+    "ar": "لا أملك هذا البريد الإلكتروني.",
+    "en": "I don't have that email.",
+}
 
 
 def _url_key(url: str) -> str:
@@ -39,6 +45,20 @@ def collect_urls(value: object) -> set[str]:
     elif isinstance(value, (list, tuple, set)):
         for item in value:
             found.update(collect_urls(item))
+    return found
+
+
+def collect_emails(value: object) -> set[str]:
+    """Collect every email address found in a tool result, lowercased."""
+    found: set[str] = set()
+    if isinstance(value, str):
+        found.update(match.group(0).lower() for match in EMAIL_RE.finditer(value))
+    elif isinstance(value, dict):
+        for item in value.values():
+            found.update(collect_emails(item))
+    elif isinstance(value, (list, tuple, set)):
+        for item in value:
+            found.update(collect_emails(item))
     return found
 
 
@@ -73,6 +93,91 @@ def _strip_urls(text: str, allowed: set[str]) -> str:
         return url if _allowed(url, allowed) else ""
 
     return URL_RE.sub(replace, text)
+
+
+def _sentence_bounds(text: str, start: int, end: int) -> tuple[int, int]:
+    """The sentence around one match, splitting only where a dot ends a sentence."""
+    left = 0
+    for boundary in BOUNDARY.finditer(text, 0, start):
+        left = boundary.end()
+    following = BOUNDARY.search(text, end)
+    right = following.start() if following else len(text)
+    return left, right
+
+
+def guard_emails(text: str, allowed_emails: set[str], language: str = "en") -> str:
+    """Replace any sentence that carries an email no tool returned this turn."""
+    if not text or not EMAIL_RE.search(text):
+        return text
+    allowed = {email.lower() for email in allowed_emails or set()}
+    replacement = NO_EMAIL.get(language, NO_EMAIL["en"])
+    spans: list[tuple[int, int]] = []
+    for match in EMAIL_RE.finditer(text):
+        if match.group(0).lower() in allowed:
+            continue
+        start, end = _sentence_bounds(text, match.start(), match.end())
+        if spans and start < spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], end))
+        else:
+            spans.append((start, end))
+    if not spans:
+        return text
+    pieces: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        pieces.append(text[cursor:start])
+        pieces.append(replacement)
+        cursor = end
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def _ambiguous_text(result: dict, language: str) -> str:
+    """A deterministic list of the people who match, so the model cannot pick one."""
+    matches = result.get("matches") or []
+    names = [person.get("name") or person.get("name_en") or "" for person in matches]
+    names = [name for name in names if name]
+    total = result.get("match_count") or len(names)
+    if language == "ar":
+        lines = [f"يوجد {total} أشخاص مطابقون:"]
+        for person, name in zip(matches, names):
+            details = ", ".join(
+                part for part in (person.get("department"), person.get("rank")) if part
+            )
+            line = f"- {name}" + (f" ({details})" if details else "")
+            if total <= 3 and person.get("email"):
+                line += f" — {person['email']}"
+            lines.append(line)
+        lines.append("أيّهم تقصد؟")
+        return "\n".join(lines)
+    lines = [f"{total} people match:"]
+    for person, name in zip(matches, names):
+        details = ", ".join(
+            part for part in (person.get("department"), person.get("rank")) if part
+        )
+        line = f"- {name}" + (f" ({details})" if details else "")
+        if total <= 3 and person.get("email"):
+            line += f" — {person['email']}"
+        lines.append(line)
+    lines.append("Which one do you mean?")
+    return "\n".join(lines)
+
+
+def guard_ambiguity(answer: str, results: list[dict] | None, language: str = "en") -> str:
+    """Replace a reply that hides an ambiguous name result with the full candidate list."""
+    for result in results or []:
+        count = result.get("match_count") or 0
+        if not 2 <= count <= 20:
+            continue
+        matches = result.get("matches") or []
+        names = [person.get("name") or person.get("name_en") or "" for person in matches]
+        names = [name for name in names if name]
+        if not names:
+            continue
+        if all(name in (answer or "") for name in names):
+            continue
+        return _ambiguous_text(result, language)
+    return answer
 
 
 def clean_answer(text: str, allowed_urls: set[str] | None = None) -> str:

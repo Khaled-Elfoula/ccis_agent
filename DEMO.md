@@ -13,9 +13,9 @@ Three doctors carry the demo. Each has a scraped email and real published office
 Dr. Sami Alwakeel (`swakeel`, CE, room 2206, swakeel@ksu.edu.sa) has **no** published office hours, so the
 demo can show what the agent says in that case.
 
-Name matching handles the short English form: "Dr. Saad Al-Ahmadi" resolves to the same person as the full
-name. A name that only partly matches comes back as **candidates, not confirmed**, and the agent asks
-"did you mean X?" instead of guessing.
+Name matching is layered: "Dr. Saad Al-Ahmadi" is an exact match and resolves to the same person as the full
+name. A spelling that is only close (`confirmed: false`) or a name several people share (`ambiguous: true`)
+comes back as a list of names, and the agent lists them and asks which one is meant instead of guessing.
 
 ## The messages and what to expect
 
@@ -35,7 +35,7 @@ name. A name that only partly matches comes back as **candidates, not confirmed*
    `faculty.ksu.edu.sa/ar/salahmadi`. Nothing invented.
 
 5. **"And Dr. Saad Abdallah AlAhmadi?"** (misspelled)
-   The same person. Name matching tolerates the missing "u" and returns the same contact details.
+   The same person: the spelling is folded in the exact layer, so the same contact details come back.
 
 6. **"When is Dr. Saad AlAhmadi free on Sunday?"**
    `get_office_hours` returns Sunday 16:00–18:00 with the profile link. The answer says these are his
@@ -49,9 +49,10 @@ name. A name that only partly matches comes back as **candidates, not confirmed*
    link. The answer says he has no published office hours and suggests emailing him. It does not estimate.
 
 9. **"When are the final exams for the first semester?"**
-   `get_calendar` returns two separate rows: بداية الاختبارات النهائية on 2026-12-13 and نهاية الاختبارات
-   النهائية on 2026-12-26, both with `dar.ksu.edu.sa/ar/current`. The answer gives both dates and says the
-   calendar is for 2026-2027.
+   The prompt's term line already says which term is running, so the answer places the dates in the year
+   before giving them. `get_calendar` returns two separate rows: بداية الاختبارات النهائية on 2026-12-13 and
+   نهاية الاختبارات النهائية on 2026-12-26, both with `dar.ksu.edu.sa/ar/current`. The answer gives both
+   dates and says the calendar is for 2026-2027.
 
 10. **"What is the last day to drop a course?"**
     `get_calendar` answers from the academic-movements page (`dar.ksu.edu.sa/ar/academictable`), not the
@@ -79,10 +80,10 @@ py -m scrapers.run --deadlines             # only the academic-movements table
 py -m scrapers.run --catalog               # only the SE course catalog
 py -m scrapers.run --programs              # only the three degree-program pages
 py -m scrapers.run --faculty --resume      # faculty lists and profiles (skips downloaded profiles)
-py scripts/report_faculty.py               # data report: counts, coverage, contacts
+py scripts/behavior_check.py               # prompt, term context, tools and guards, no network
+py scripts/check_models.py                 # each model in the chain: text answer and a tool call
 py scripts/prepare_deploy.py               # checkpoint the DB, show its size, print the git commands
 py -m pytest -q                            # the whole test suite
-py scripts/demo_check.py                   # run the twelve messages through the real agent
 py main.py                                 # start the Telegram bot
 ```
 
@@ -90,6 +91,9 @@ py main.py                                 # start the Telegram bot
 calendar, the academic-movements table and the course catalog, then prints the row count of each table. It
 does **not** fetch profiles; use `--faculty` for those. Faculty profile scraping is paused: the host was
 throttling profile requests, so the stored 314 rows stay as they are.
+
+The database is refreshed by hand and then committed. The bot never scrapes on a schedule and never while a
+user waits.
 
 The database is refreshed by hand and then committed. The bot never scrapes on a schedule and never while a
 user waits.

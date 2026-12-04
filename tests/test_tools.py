@@ -159,9 +159,12 @@ def directory(tmp_path, monkeypatch):
 
 
 def test_find_contact_returns_one_person_without_source_metadata(directory):
-    results = find_contact("د. سعد الاحمدي", db_path=directory)
-    assert len(results) == 1
-    person = results[0]
+    result = find_contact("د. سعد الاحمدي", db_path=directory)
+    assert result["match_count"] == 1
+    assert result["ambiguous"] is False
+    assert result["confirmed"] is True
+    assert result["layer"] == "exact"
+    person = result["matches"][0]
     assert person["name"] == "سعد عبدالله الأحمدي"
     assert person["name_en"] == "Saad Abdullah AlAhmadi"
     assert person["rank"] == "أستاذ"
@@ -175,35 +178,38 @@ def test_find_contact_returns_one_person_without_source_metadata(directory):
 
 def test_find_contact_returns_candidates_when_the_name_is_ambiguous(directory):
     result = find_contact("محمد السالم", db_path=directory)
-    assert result["status"] == "candidates, not confirmed"
-    assert {person["name"] for person in result["candidates"]} == {
+    assert result["ambiguous"] is True
+    assert result["match_count"] == 2
+    assert result["layer"] == "exact"
+    assert {person["name"] for person in result["matches"]} == {
         "محمد عبدالله السالم",
         "محمد سعد السالم",
     }
-    assert "did you mean" in result["message"]
 
 
 def test_find_contact_resolves_the_short_english_name(directory):
     """The demo case: the short English form is him, not a candidate for somebody else."""
-    results = find_contact("Dr. Saad Al-Ahmadi", db_path=directory)
-    assert isinstance(results, list)
-    assert results[0]["name_en"] == "Saad Abdullah AlAhmadi"
-    assert results[0]["email"] == "salahmadi@ksu.edu.sa"
+    result = find_contact("Dr. Saad Al-Ahmadi", db_path=directory)
+    assert result["confirmed"] is True
+    assert result["matches"][0]["name_en"] == "Saad Abdullah AlAhmadi"
+    assert result["matches"][0]["email"] == "salahmadi@ksu.edu.sa"
 
 
 def test_find_contact_labels_a_below_threshold_match_as_unconfirmed(directory):
     """A shared family name only is a question for the user, never an answer."""
     result = find_contact("Saud AlAhmadi", db_path=directory)
+    assert result["layer"] == "fuzzy"
+    assert result["confirmed"] is False
     assert result["status"] == "candidates, not confirmed"
-    assert [person["name_en"] for person in result["candidates"]] == ["Saad Abdullah AlAhmadi"]
-    assert "did you mean" in result["message"]
+    assert [person["name_en"] for person in result["matches"]] == ["Saad Abdullah AlAhmadi"]
 
 
 def test_find_contact_does_not_invent_an_email(directory):
-    results = find_contact("محمد شميم حسين", db_path=directory)
-    person = results[0]
+    result = find_contact("محمد شميم حسين", db_path=directory)
+    person = result["matches"][0]
     assert person["email"] is None
     assert (person["building"], person["room"]) == ("31", "2115")
+    assert person["profile_url"] == "https://faculty.ksu.edu.sa/ar/mshossain"
     assert person["profile_url"] == "https://faculty.ksu.edu.sa/ar/mshossain"
 
 
@@ -221,8 +227,9 @@ def test_find_contact_on_an_empty_directory(tmp_path, monkeypatch):
 
 def test_find_contact_uses_an_override_first(directory, monkeypatch):
     monkeypatch.setattr(tools_module, "load_overrides", lambda: {"سعد الاحمدي": "msalem2"})
-    results = find_contact("سعد الاحمدي", db_path=directory)
-    assert results[0]["name"] == "محمد سعد السالم"
+    result = find_contact("سعد الاحمدي", db_path=directory)
+    assert result["layer"] == "override"
+    assert result["matches"][0]["name"] == "محمد سعد السالم"
 
 
 def test_find_contact_missing_database_is_an_error(tmp_path, monkeypatch):
@@ -231,8 +238,8 @@ def test_find_contact_missing_database_is_an_error(tmp_path, monkeypatch):
 
 
 def test_execute_tool_runs_find_contact(directory):
-    results = execute_tool(
+    result = execute_tool(
         "find_contact", {"person_or_role": "محمد شميم حسين", "db_path": str(directory)}
     )
-    assert results[0]["name"] == "محمد شميم حسين"
+    assert result["matches"][0]["name"] == "محمد شميم حسين"
     assert "error" in execute_tool("find_contact", {})

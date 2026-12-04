@@ -1,4 +1,4 @@
-"""Gemini function declarations and their SQLite-backed implementations."""
+"""The tool handlers, backed by SQLite."""
 
 import json
 import re
@@ -6,15 +6,14 @@ import sqlite3
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from google.genai import types
 
 import config
 import db as database
 from agent.arabic import fts_query, normalize_arabic, search_form
-from agent.names import MAX_CANDIDATES, load_overrides, match_faculty, normalize_name
+from agent import clock, terms
+from agent.llm.specs import CALENDAR_LIMIT, DEFAULT_LIMIT, MAX_LIMIT
+from agent.names import load_overrides, resolve
 
-MAX_LIMIT = 20
-DEFAULT_LIMIT = 5
 MAX_PASSAGE_CHARS = 1500
 
 
@@ -73,41 +72,6 @@ def search_kb(
     ]
 
 
-SEARCH_KB_DECLARATION = types.FunctionDeclaration(
-    name="search_kb",
-    description=(
-        "Search the College of Computer and Information Sciences knowledge base: college overview and "
-        "departments, admission steps, transfer conditions, forms and regulations, and the college's "
-        "contact details and academic affairs agency. Use it for general factual questions about the "
-        "college before answering; do not answer such questions from memory. For a list of degree "
-        "programmes, or for one programme's admission conditions, use list_programs instead. "
-        "Queries may be Arabic or English. "
-        "Returns a ranked list of passages, each with the passage text, the page title, the source_url to "
-        "cite and the scraped_at date to check for staleness. "
-        "Returns {\"error\": ...} when nothing matches, which means you must not invent an answer."
-    ),
-    parameters=types.Schema(
-        type=types.Type.OBJECT,
-        properties={
-            "query": types.Schema(
-                type=types.Type.STRING,
-                description="What to look for, as a few keywords or a short phrase in the user's language.",
-            ),
-            "lang": types.Schema(
-                type=types.Type.STRING,
-                enum=["ar", "en"],
-                description="Restrict results to Arabic or English pages. Omit to search all pages.",
-            ),
-            "limit": types.Schema(
-                type=types.Type.INTEGER,
-                description=f"How many passages to return, 1 to {MAX_LIMIT}. Default {DEFAULT_LIMIT}.",
-            ),
-        },
-        required=["query"],
-    ),
-)
-
-
 def _contact(row: dict) -> dict:
     """Shape one faculty row for the model: contact fields only."""
     record = {
@@ -130,24 +94,35 @@ def _contact(row: dict) -> dict:
     return record
 
 
-def _candidates_result(rows: list[dict]) -> dict:
-    """Shape an unconfirmed lookup so it can never be read as an answer."""
-    contacts = [_contact(row) for row in rows]
-    names = [contact["name"] or contact.get("name_en") or "unknown" for contact in contacts]
-    return {
-        "status": "candidates, not confirmed",
-        "message": (
-            f"Candidates, not confirmed — did you mean {' or '.join(names)}? "
-            "Ask the user which one they mean; never pick one yourself."
-        ),
-        "candidates": contacts,
+def _resolution_result(resolution) -> dict:
+    """Shape a resolver result for the model: every match, the count, ambiguity, layer."""
+    contacts = [_contact(row) for row in resolution.rows]
+    result = {
+        "matches": contacts,
+        "match_count": resolution.total,
+        "ambiguous": resolution.ambiguous,
+        "confirmed": resolution.confirmed,
+        "layer": resolution.layer,
     }
+    if not resolution.confirmed:
+        result["status"] = "candidates, not confirmed"
+        result["message"] = (
+            "No name matched exactly. Ask the user which of these people they mean "
+            "before giving any details."
+        )
+    if resolution.total > len(contacts):
+        result["displayed"] = len(contacts)
+        result["note"] = (
+            f"Showing {len(contacts)} of {resolution.total} matches: ask for the first "
+            "name or the department to narrow it down."
+        )
+    return result
 
 
-def _lookup(person_or_role: str, db_path=None) -> tuple[dict | None, list[dict], dict | None]:
-    """Resolve a name to one faculty row, or to candidates, or to an error."""
+def _resolve_person(person_or_role: str, db_path=None):
+    """Resolve a name against the faculty table, or return the error to give the model."""
     if not person_or_role or not person_or_role.strip():
-        return None, [], {"error": "empty name"}
+        return None, {"error": "empty name"}
     try:
         conn = database.connect(db_path or config.DB_PATH)
         try:
@@ -155,62 +130,26 @@ def _lookup(person_or_role: str, db_path=None) -> tuple[dict | None, list[dict],
         finally:
             conn.close()
     except sqlite3.Error as exc:
-        return None, [], {"error": f"faculty directory unavailable: {exc}"}
-
+        return None, {"error": f"faculty directory unavailable: {exc}"}
     records = [dict(row) for row in rows]
     if not records:
-        return None, [], {"error": "faculty directory is empty"}
-
-    override = load_overrides().get(normalize_name(person_or_role))
-    if override:
-        record = next((row for row in records if row["username"] == override), None)
-        if record is not None:
-            return record, [], None
-
-    match = match_faculty(person_or_role, records, limit=MAX_CANDIDATES)
-    if match.accepted is not None:
-        return match.accepted, [], None
-    if match.candidates:
-        return None, match.candidates, None
-    return None, [], {"error": "no match found"}
+        return None, {"error": "faculty directory is empty"}
+    resolution = resolve(person_or_role, records, load_overrides())
+    if not resolution.total:
+        return None, {"error": "no match found"}
+    return resolution, None
 
 
 def find_contact(
     person_or_role: str,
     db_path: str | Path | None = None,
-) -> list[dict] | dict:
-    """Look a person up by name and return their contact details (spec.md section 8)."""
-    record, candidates, error = _lookup(person_or_role, db_path)
+) -> dict:
+    """Look a person up by name and return everyone who matches, with the layer."""
+    resolution, error = _resolve_person(person_or_role, db_path)
     if error is not None:
         return error
-    if record is not None:
-        return [_contact(record)]
-    return _candidates_result(candidates)
+    return _resolution_result(resolution)
 
-
-FIND_CONTACT_DECLARATION = types.FunctionDeclaration(
-    name="find_contact",
-    description=(
-        "Look up a college member by name and return their contact details: rank, department, office "
-        "(building and room), email and the profile link. Arabic spelling variants, missing "
-        "middle names and titles such as د. or أ.د. are handled. "
-        "Returns a list with exactly one person when the match is confirmed. "
-        "When the name is not confirmed it returns {status: 'candidates, not confirmed', message, "
-        "candidates: [...]}: ask the user 'did you mean X?' and never present a candidate as the answer. "
-        "Returns {\"error\": ...} when nobody matches, which means you must say you "
-        "could not find that person instead of inventing contact details."
-    ),
-    parameters=types.Schema(
-        type=types.Type.OBJECT,
-        properties={
-            "person_or_role": types.Schema(
-                type=types.Type.STRING,
-                description="The name of the person, in Arabic or English, as the user wrote it.",
-            ),
-        },
-        required=["person_or_role"],
-    ),
-)
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
@@ -224,7 +163,6 @@ DAY_ALIASES = {
     "saturday": "Saturday", "sat": "Saturday", "السبت": "Saturday",
 }
 
-CALENDAR_LIMIT = 8
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
@@ -267,11 +205,12 @@ def get_office_hours(
     db_path: str | Path | None = None,
 ) -> dict:
     """Return a person's published office hours, or their contact details when they have none."""
-    record, candidates, error = _lookup(faculty_name, db_path)
+    resolution, error = _resolve_person(faculty_name, db_path)
     if error is not None:
         return error
-    if record is None:
-        return _candidates_result(candidates)
+    if resolution.ambiguous or not resolution.confirmed:
+        return _resolution_result(resolution)
+    record = resolution.rows[0]
 
     wanted = None
     if day and str(day).strip():
@@ -311,37 +250,6 @@ def get_office_hours(
     if len(readable) < len(rows):
         result["unreadable_rows"] = len(rows) - len(readable)
     return result
-
-
-GET_OFFICE_HOURS_DECLARATION = types.FunctionDeclaration(
-    name="get_office_hours",
-    description=(
-        "Return a faculty member's published office hours, read from their profile page. "
-        "Read-only: it never books, reserves or sends anything, and it does not estimate or compute "
-        "free times. "
-        "Returns {faculty, office_hours: [{day, start, end}]}, plus day when the user asked for one "
-        "day; unreadable_rows counts published rows whose times could not be read. "
-        "When the doctor has no published office hours at all it returns {no_office_hours: true, "
-        "faculty, email, office, profile_url} instead, so you can give their email and office. "
-        "When the name is not confirmed it returns {status: 'candidates, not confirmed', message, "
-        "candidates: [...]}: ask the user 'did you mean X?' and never present a candidate as the "
-        "answer. Returns {\"error\": ...} when nobody matches."
-    ),
-    parameters=types.Schema(
-        type=types.Type.OBJECT,
-        properties={
-            "faculty_name": types.Schema(
-                type=types.Type.STRING,
-                description="The faculty member's name in Arabic or English, as the user wrote it.",
-            ),
-            "day": types.Schema(
-                type=types.Type.STRING,
-                description="Optional day name, English or Arabic, e.g. Sunday or الأحد. Omit for the whole week.",
-            ),
-        },
-        required=["faculty_name"],
-    ),
-)
 
 
 def _calendar_rows(db_path=None) -> tuple[list[dict], dict | None]:
@@ -465,6 +373,13 @@ def _term_matches(term: str, stored: str | None) -> bool:
     return bool(wanted) and bool(have) and (wanted in have or have in wanted)
 
 
+def _year_matches(year: str, stored: str | None) -> bool:
+    """True when the asked academic year is the stored one, ignoring spaces."""
+    wanted = str(year).replace(" ", "")
+    have = str(stored or "").replace(" ", "")
+    return bool(wanted) and bool(have) and (wanted in have or have in wanted)
+
+
 def _flag(value) -> bool:
     """Read a model boolean that may arrive as a string."""
     return value is True or str(value).strip().lower() in ("true", "1", "yes")
@@ -546,30 +461,51 @@ def _add_status(record: dict, today: str) -> dict:
     return record
 
 
-STATUS_ORDER = {"open_now": 0, "upcoming": 1, "past": 2, None: 3}
+def _add_relevance(record: dict, context) -> dict:
+    """Tag a row with the term it belongs to and whether that term is the current one."""
+    key = terms.term_key(record.get("term"))
+    current = (
+        context.term is not None
+        and key == context.term
+        and (
+            not context.academic_year
+            or not record.get("academic_year")
+            or record.get("academic_year") == context.academic_year
+        )
+    )
+    record["is_current_term"] = bool(current)
+    if not current:
+        record["relevance"] = "other_term"
+    elif record["status"] == "past":
+        record["relevance"] = "current_term_past"
+    else:
+        record["relevance"] = "current_term_upcoming"
+    return record
 
 
 def _sort_key(record: dict) -> tuple:
-    """Open rows first, and among them the one that closes soonest."""
-    if record["status"] == "open_now":
-        when = record["end_date"] or record["start_date"] or "9999-99-99"
-    else:
-        when = record["start_date"] or "9999-99-99"
-    return (STATUS_ORDER.get(record["status"], 3), when, record["title"])
+    """Current-term rows first by date, then the other terms by date."""
+    return (
+        0 if record.get("is_current_term") else 1,
+        record.get("start_date") or "9999-99-99",
+        record["title"],
+    )
 
 
 def get_calendar(
     topic: str | None = None,
     term: str | None = None,
+    year: str | None = None,
     upcoming_only: bool = False,
     db_path: str | Path | None = None,
     today: date | None = None,
 ) -> list[dict] | dict:
-    """Return calendar dates and academic movements matching a topic and term.
+    """Return calendar dates and academic movements matching a topic, term and year.
 
     One tool for both sources: the calendar page's single dates and the
-    academic-movements table's windows. Each row carries its status and, when it is
-    open or upcoming, the days left or the days until it starts, all computed here.
+    academic-movements table's windows. Each row carries its status, the term it
+    belongs to, whether that is the current term and its relevance, all computed
+    here. Unless a term or a year is named, the current term's rows come first.
     """
     events, events_error = _calendar_rows(db_path)
     movements, movements_error = _deadline_rows(db_path)
@@ -581,14 +517,19 @@ def get_calendar(
     if not records:
         return {"error": "calendar is empty"}
 
-    now = (today or date.today()).isoformat()
+    day = today or clock.today()
+    context = terms.build_context(day, db_path)
+    now = day.isoformat()
     selected: list[dict] = []
     for record in records:
         if not _matches_topic(topic, record["title"]):
             continue
         if term and str(term).strip() and not _term_matches(term, record["term"]):
             continue
+        if year and str(year).strip() and not _year_matches(year, record["academic_year"]):
+            continue
         _add_status(record, now)
+        _add_relevance(record, context)
         if _flag(upcoming_only) and record["status"] == "past":
             continue
         selected.append(record)
@@ -596,52 +537,6 @@ def get_calendar(
         return {"error": "no matching calendar events"}
     selected.sort(key=_sort_key)
     return selected[:CALENDAR_LIMIT]
-
-
-GET_CALENDAR_DECLARATION = types.FunctionDeclaration(
-    name="get_calendar",
-    description=(
-        "Look up university dates and academic deadlines: the start and end of study, holidays, the "
-        "final exam periods and the summer term from the academic calendar page, and the student "
-        "academic movements (add/drop, course withdrawal, withdrawal from the university, postponing a "
-        "term, absence excuses, internal transfer, exemption, final and make-up exams, holidays) from the "
-        "academic-movements table. Use it for every date or deadline question; never answer one from "
-        "memory. "
-        "Returns rows {title, term, academic_year, kind, start_date, end_date, weekdays, date_hijri, "
-        "note, page_updated, status, source_url, scraped_at}, where kind is action, holiday, semester_start "
-        "or exam and status is past, open_now or upcoming. A row that is open now carries "
-        "days_left_until_end and an upcoming row carries days_until_start; a row with no date has status "
-        "null and its text in note. page_updated is the date the source page itself gives. Give the status "
-        "first, with the weekday and the date, and never compute a date or a count of days yourself. "
-        "Mention page_updated only when the result carries stale=true. "
-        "Set upcoming_only=true to leave out rows that have already ended. "
-        "Returns {\"error\": \"no matching calendar events\"} when nothing matches: say the date is not on "
-        "the university calendar and do not guess. "
-        "Returns {\"error\": \"calendar is empty\"} when neither page has been downloaded yet."
-    ),
-    parameters=types.Schema(
-        type=types.Type.OBJECT,
-        properties={
-            "topic": types.Schema(
-                type=types.Type.STRING,
-                description=(
-                    "What to look for, e.g. بداية الدراسة, الاختبارات النهائية, إجازة, "
-                    "الاعتذار عن مقرر, الانسحاب من الجامعة, الحذف والإضافة, تأجيل الفصل, "
-                    "عذر غياب, تحويل داخلي, اختبار بديل, إعفاء. Arabic or English; omit for every row."
-                ),
-            ),
-            "term": types.Schema(
-                type=types.Type.STRING,
-                description="Optional term, e.g. الفصل الدراسي الأول or الفصل الصيفي. Omit for all terms.",
-            ),
-            "upcoming_only": types.Schema(
-                type=types.Type.BOOLEAN,
-                description="When true, leave out rows that have already ended.",
-            ),
-        },
-        required=[],
-    ),
-)
 
 
 PROGRAM_LEVELS = {
@@ -731,44 +626,6 @@ def list_programs(
             record["requirements"] = row["requirements_ar"]
         result.append(record)
     return result
-
-
-LIST_PROGRAMS_DECLARATION = types.FunctionDeclaration(
-    name="list_programs",
-    description=(
-        "List the college's degree programmes from its three program pages: every bachelor, "
-        "master and PhD programme, with its department. Use it whenever the user asks what "
-        "programmes the college offers, or asks about the programmes of one department or one "
-        "level. Return every programme the tool gives; do not answer with only one when several "
-        "match. Set include_requirements only when the user asks about admission conditions."
-    ),
-    parameters=types.Schema(
-        type=types.Type.OBJECT,
-        properties={
-            "level": types.Schema(
-                type=types.Type.STRING,
-                enum=["bachelor", "master", "phd"],
-                description="Optional level: bachelor, master or phd. Omit for all levels.",
-            ),
-            "department": types.Schema(
-                type=types.Type.STRING,
-                enum=["CS", "CE", "IT", "SE", "IS", "shared"],
-                description=(
-                    "Optional department: CS, CE, IT, SE, IS, or shared for a joint programme. "
-                    "Omit for every department."
-                ),
-            ),
-            "include_requirements": types.Schema(
-                type=types.Type.BOOLEAN,
-                description=(
-                    "Include each programme's admission conditions. Use it only when the user asks "
-                    "about admission requirements."
-                ),
-            ),
-        },
-        required=[],
-    ),
-)
 
 
 EMAIL_SUBJECTS = {"ar": "استفسار: {summary}", "en": "Enquiry: {summary}"}
@@ -939,39 +796,6 @@ def find_course(
     return [_course_summary(row) for row in matches[:COURSE_LIMIT]]
 
 
-FIND_COURSE_DECLARATION = types.FunctionDeclaration(
-    name="find_course",
-    description=(
-        "Look up a course in the Software Engineering department catalog. The query may be a code in any "
-        "form ('هاب312', '312 هاب', 'هاب ٣١٢', 'hab 312') or words from the course name or description. "
-        "One exact code returns everything: the code as written, the name, the level, the hours broken "
-        "down (credit, lecture, lab and tutorial), the prerequisites (codes, or a minimum credit-hour "
-        "requirement), the co-requisites, the description, and 'unlocks', the codes of the courses that "
-        "list this code as a prerequisite. "
-        "A null name means the catalog does not list a name for that course: say the name is not listed "
-        "and give the description, never guess a name. "
-        "Several matches return code, name, credit hours, a short description and the source. "
-        "Every result includes source_url and scraped_at. "
-        "Returns {\"error\": \"no matching course\"} when nothing matches."
-    ),
-    parameters=types.Schema(
-        type=types.Type.OBJECT,
-        properties={
-            "query": types.Schema(
-                type=types.Type.STRING,
-                description="A course code or words from the course name or description.",
-            ),
-            "level": types.Schema(
-                type=types.Type.STRING,
-                enum=["bachelor", "graduate"],
-                description="Optional level filter.",
-            ),
-        },
-        required=["query"],
-    ),
-)
-
-
 def list_courses(
     level: str | None = None,
     db_path: str | Path | None = None,
@@ -997,26 +821,6 @@ def list_courses(
         for row in rows[:COURSE_LIST_LIMIT]
     ]
 
-
-LIST_COURSES_DECLARATION = types.FunctionDeclaration(
-    name="list_courses",
-    description=(
-        "List the Software Engineering catalog's courses as code, name, credit hours and level, for one "
-        "level or for both. Use it to show what a level offers, not to answer a question about one course "
-        "(use find_course for that). A null name means the catalog does not list one."
-    ),
-    parameters=types.Schema(
-        type=types.Type.OBJECT,
-        properties={
-            "level": types.Schema(
-                type=types.Type.STRING,
-                enum=["bachelor", "graduate"],
-                description="Optional level: bachelor or graduate. Omit for both.",
-            ),
-        },
-        required=[],
-    ),
-)
 
 EMAIL_BODIES = {
     "ar": (
@@ -1091,36 +895,6 @@ def draft_email(
     }
 
 
-DRAFT_EMAIL_DECLARATION = types.FunctionDeclaration(
-    name="draft_email",
-    description=(
-        "Draft a ready-to-send email to a contact about a student's case, in Arabic or English. "
-        "Pass the recipient exactly as find_contact or a college page gave it; an email address that is not in "
-        "the sources is refused. The body keeps the placeholders [Your name] and [Your ID] for the student to "
-        "fill in, and the agent never sends the email itself. Returns {subject, body}."
-    ),
-    parameters=types.Schema(
-        type=types.Type.OBJECT,
-        properties={
-            "to": types.Schema(
-                type=types.Type.STRING,
-                description="The recipient: an email from find_contact, or the office name and page link.",
-            ),
-            "case_summary": types.Schema(
-                type=types.Type.STRING,
-                description="One short line on what the student needs, in the language of the draft.",
-            ),
-            "lang": types.Schema(
-                type=types.Type.STRING,
-                enum=["ar", "en"],
-                description="Language of the draft: ar for Arabic, en for English.",
-            ),
-        },
-        required=["to", "case_summary", "lang"],
-    ),
-)
-
-
 def handoff(
     reason: str,
     contact: str,
@@ -1158,53 +932,6 @@ def handoff(
     return {"message": message}
 
 
-HANDOFF_DECLARATION = types.FunctionDeclaration(
-    name="handoff",
-    description=(
-        "Hand a case to a person or office: petitions, exceptions, grade appeals, withdrawals after the "
-        "deadline, academic warnings, discipline, or anything the sources do not cover. "
-        "Give the reason in one sentence and the contact from find_contact or a college page. "
-        "When an office has no published email, pass the office name and its page link and say the email was "
-        "not found. An email that is not in the sources is refused. "
-        "Returns {message} with the reason, the contact and a ready email template that keeps "
-        "the placeholders [Your name] and [Your ID]."
-    ),
-    parameters=types.Schema(
-        type=types.Type.OBJECT,
-        properties={
-            "reason": types.Schema(
-                type=types.Type.STRING,
-                description="One sentence on why this case needs a person, in the user's language.",
-            ),
-            "contact": types.Schema(
-                type=types.Type.STRING,
-                description="The contact from find_contact, or the office name with its page link.",
-            ),
-            "lang": types.Schema(
-                type=types.Type.STRING,
-                enum=["ar", "en"],
-                description="Language of the template: ar for Arabic, en for English.",
-            ),
-        },
-        required=["reason", "contact", "lang"],
-    ),
-)
-
-TOOLS = [
-    types.Tool(
-        function_declarations=[
-            SEARCH_KB_DECLARATION,
-            GET_CALENDAR_DECLARATION,
-            FIND_CONTACT_DECLARATION,
-            GET_OFFICE_HOURS_DECLARATION,
-            FIND_COURSE_DECLARATION,
-            LIST_COURSES_DECLARATION,
-            DRAFT_EMAIL_DECLARATION,
-            HANDOFF_DECLARATION,
-            LIST_PROGRAMS_DECLARATION,
-        ]
-    )
-]
 HANDLERS = {
     "search_kb": search_kb,
     "get_calendar": get_calendar,
@@ -1216,7 +943,6 @@ HANDLERS = {
     "list_courses": list_courses,
     "list_programs": list_programs,
 }
-
 
 
 def _instant(value) -> datetime | None:

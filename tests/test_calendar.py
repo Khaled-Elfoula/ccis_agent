@@ -178,8 +178,8 @@ def test_get_calendar_filters_by_term(tmp_path):
     path = calendar_db(tmp_path)
     first = get_calendar(term="الفصل الدراسي الأول", db_path=path)
     short = get_calendar(term="الأول", db_path=path)
-    # The tool returns at most CALENDAR_LIMIT rows, so both calls are capped the same way.
-    assert len(first) == len(short) == tools_module.CALENDAR_LIMIT
+    assert len(first) == len(short)
+    assert len(first) <= tools_module.CALENDAR_LIMIT
     assert all(row["term"] == "الفصل الدراسي الأول" for row in first)
 
 

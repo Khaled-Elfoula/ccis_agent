@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+import agent.tools as tools_module
 import db as database
 from agent.tools import get_calendar
 from scrapers.calendar import parse_calendar
@@ -295,7 +296,7 @@ def test_the_term_filter_reaches_the_academic_table(tmp_path):
 def test_results_are_capped_and_the_result_shape_is_the_same_for_both_sources(tmp_path):
     path = both_sources_db(tmp_path)
     rows = get_calendar(db_path=path, today=TODAY)
-    assert len(rows) == 8
+    assert len(rows) == tools_module.CALENDAR_LIMIT
     keys = {
         "title", "term", "academic_year", "kind", "start_date", "end_date",
         "weekdays", "date_hijri", "note", "status", "source_url", "scraped_at",

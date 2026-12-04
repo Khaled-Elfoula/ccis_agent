@@ -65,18 +65,20 @@ def test_an_unconfirmed_name_is_labelled_not_answered(faculty_db):
     """A shared family name only must come back as a question, with no hours attached."""
     result = get_office_hours("Saud AlAhmadi", db_path=faculty_db)
     assert result["status"] == "candidates, not confirmed"
+    assert result["confirmed"] is False
+    assert result["layer"] == "fuzzy"
     assert "office_hours" not in result
-    assert [person["name"] for person in result["candidates"]] == ["سعد عبدالله الأحمدي"]
+    assert [person["name"] for person in result["matches"]] == ["سعد عبدالله الأحمدي"]
 
 
 def test_ambiguous_name_returns_candidates(faculty_db):
     result = get_office_hours("محمد السالم", db_path=faculty_db)
-    assert result["status"] == "candidates, not confirmed"
-    assert {person["name"] for person in result["candidates"]} == {
+    assert result["ambiguous"] is True
+    assert result["match_count"] == 2
+    assert {person["name"] for person in result["matches"]} == {
         "محمد عبدالله السالم",
         "محمد سعد السالم",
     }
-    assert "did you mean" in result["message"]
 
 
 def test_unknown_name_unknown_day_and_empty_name(faculty_db):

@@ -2,18 +2,25 @@
 
 import json
 import logging
+import re
 import time
-
-from google import genai
-from google.genai import errors as genai_errors
-from google.genai import types
+from dataclasses import dataclass, field
 
 import config
-from agent.answer import clean_answer, collect_urls
+from agent import clock, terms
+from agent.answer import (
+    clean_answer,
+    collect_emails,
+    collect_urls,
+    guard_ambiguity,
+    guard_emails,
+)
 from agent.arabic import detect_language
-from agent.prompts import load_system_prompt
-from agent.tools import TOOLS, execute_tool
-
+from agent.llm import ProviderError, build_providers
+from agent.llm.specs import TOOL_SPECS
+from agent.llm.types import assistant_message, user_message
+from agent.prompts import load_prompt_template, render_prompt
+from agent.tools import execute_tool
 
 logger = logging.getLogger(__name__)
 
@@ -21,8 +28,19 @@ FRIENDLY_ERROR = (
     "Sorry, something went wrong on my side just now. Please try again in a moment.\n"
     "عذراً، حدث خطأ مؤقت. حاول مرة أخرى بعد قليل."
 )
-RETRY_DELAY = 2.0
-RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+SHORTEN = {
+    "ar": "رسالتك طويلة جداً. اختصرها إلى 1000 حرف أو أقل وسأجيبك.",
+    "en": "That message is too long. Please shorten it to 1000 characters or fewer and I will answer.",
+}
+MAX_INPUT_CHARS = 1000
+BUDGET_SECONDS = 75.0
+CALL_TIMEOUT = 20.0
+MODEL_PAUSE = 1.0
+EXTRA_PASS_DELAY = 3.0
+COOLDOWN_SECONDS = 60.0
+COOLDOWN_STATUS = {429, 503}
+DROP_STATUS = {404}
+CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 FINAL_NUDGE = (
     "You have reached the tool-call limit for this message. Answer now with what you "
     "already have, or hand off if you still cannot answer."
@@ -35,173 +53,240 @@ LANGUAGE_RULE = (
 )
 
 
+@dataclass
+class TurnResult:
+    """One finished turn: the text, the model that produced it and any ambiguous lookups."""
+
+    text: str
+    model: str | None = None
+    ambiguous: list[dict] = field(default_factory=list)
+
+
+def sanitize_input(text: str) -> str:
+    """Drop control characters and surrounding whitespace from the user's message."""
+    return CONTROL.sub("", text or "").strip()
+
+
+def has_foreign_script(text: str) -> bool:
+    """True when the reply contains letters from a script other than Arabic or Latin."""
+    for char in text or "":
+        if not char.isalpha():
+            continue
+        if char.isascii():
+            continue
+        code = ord(char)
+        if 0x0600 <= code <= 0x06FF or 0x0750 <= code <= 0x077F:
+            continue
+        if 0xFB50 <= code <= 0xFDFF or 0xFE70 <= code <= 0xFEFF:
+            continue
+        return True
+    return False
+
+
 class Agent:
     """Runs one turn per chat and keeps short in-memory history."""
 
     def __init__(
         self,
-        client: genai.Client | None = None,
-        model: str | None = None,
+        providers: list | None = None,
         system_prompt: str | None = None,
+        template: str | None = None,
         max_tool_calls: int | None = None,
         history_messages: int | None = None,
-        fallback_models: list[str] | None = None,
+        today=None,
     ) -> None:
-        self.client = client or genai.Client(api_key=config.GEMINI_API_KEY)
-        self.model = model or config.MODEL
-        self.fallback_models = _fallback_chain(
-            self.model, config.MODEL_FALLBACKS if fallback_models is None else fallback_models
-        )
-        self.system_prompt = system_prompt or load_system_prompt()
+        self.providers = providers if providers is not None else build_providers()
+        self.template = system_prompt or template or load_prompt_template()
         self.max_tool_calls = config.MAX_TOOL_CALLS if max_tool_calls is None else max_tool_calls
         self.history_messages = (
             config.HISTORY_MESSAGES if history_messages is None else history_messages
         )
-        self._history: dict[int, list[types.Content]] = {}
+        self._today = today or clock.today
+        self._history: dict[int, list[dict]] = {}
         self.last_tools: dict[int, list[str]] = {}
+        self.last_model: dict[int, str | None] = {}
+        self._cooldown: dict[str, float] = {}
+        self._dropped: set[str] = set()
+
     def reset(self, chat_id: int) -> None:
         """Forget the conversation with one chat."""
         self._history.pop(chat_id, None)
         self.last_tools.pop(chat_id, None)
+        self.last_model.pop(chat_id, None)
 
     def reply(self, chat_id: int, text: str) -> str:
-        """Answer one user message, running tool calls until the model stops."""
+        """Answer one user message, walking the model chain until one turn succeeds."""
+        text = sanitize_input(text)
+        if not text:
+            return ""
+        language = detect_language(text)
+        if len(text) > MAX_INPUT_CHARS:
+            return SHORTEN[language]
+
         history = self._history.setdefault(chat_id, [])
-        turn = [*history, types.Content(role="user", parts=[types.Part(text=text)])]
+        messages = [*history, user_message(text)]
         tools: list[str] = []
         allowed_urls = collect_urls(text)
-        answer = self._run(turn, detect_language(text), tools, allowed_urls)
+        allowed_emails: set[str] = set()
+        system = _system_prompt(self.template, self._today(), language)
+        result = self._run(messages, system, language, tools, allowed_urls, allowed_emails)
+
+        answer = guard_ambiguity(result.text, result.ambiguous, language)
+        answer = guard_emails(answer, allowed_emails, language)
         answer = clean_answer(answer, allowed_urls)
         self.last_tools[chat_id] = tools
-        history.extend(
-            [
-                types.Content(role="user", parts=[types.Part(text=text)]),
-                types.Content(role="model", parts=[types.Part(text=answer)]),
-            ]
-        )
+        self.last_model[chat_id] = result.model
+        history.extend([user_message(text), assistant_message(answer)])
         del history[: max(0, len(history) - self.history_messages)]
         return answer
 
     def _run(
         self,
-        contents: list[types.Content],
-        language: str = "en",
-        tools: list[str] | None = None,
-        allowed_urls: set[str] | None = None,
-    ) -> str:
-        """Drive the tool-call loop for one turn, within the call budget."""
+        messages: list[dict],
+        system: str,
+        language: str,
+        tools: list[str],
+        allowed_urls: set[str],
+        allowed_emails: set[str],
+    ) -> TurnResult:
+        """Walk the provider chain once, then once more after a short pause."""
+        deadline = time.monotonic() + BUDGET_SECONDS
+        chain = self._available()
+        for attempt_pass in range(2):
+            for provider in chain:
+                if provider.key in self._dropped or time.monotonic() >= deadline:
+                    continue
+                try:
+                    return self._attempt(
+                        provider,
+                        messages,
+                        system,
+                        language,
+                        tools,
+                        allowed_urls,
+                        allowed_emails,
+                        deadline,
+                    )
+                except ProviderError as exc:
+                    self._record_failure(provider, exc)
+                    logger.warning("model %s failed: %s", provider.key, exc)
+                if time.monotonic() < deadline:
+                    time.sleep(MODEL_PAUSE)
+            if attempt_pass == 0 and deadline - time.monotonic() > EXTRA_PASS_DELAY:
+                time.sleep(EXTRA_PASS_DELAY)
+                continue
+            break
+        return TurnResult(FRIENDLY_ERROR)
+
+    def _attempt(
+        self,
+        provider,
+        messages: list[dict],
+        system: str,
+        language: str,
+        tools: list[str],
+        allowed_urls: set[str],
+        allowed_emails: set[str],
+        deadline: float,
+    ) -> TurnResult:
+        """Run one fresh tool loop on one provider; raise ProviderError to move on."""
+        turn = [dict(message) for message in messages]
         seen: set[str] = set()
         calls = 0
-        allowed = allowed_urls if allowed_urls is not None else set()
+        ambiguous: list[dict] = []
         while True:
-            response = self._generate(contents, with_tools=True, language=language)
-            if response is None:
-                return FRIENDLY_ERROR
-            function_calls = response.function_calls or []
-            if not function_calls:
-                return clean_answer(_text(response) or FRIENDLY_ERROR, allowed)
-
-            model_content = response.candidates[0].content
-            if model_content is not None:
-                contents.append(model_content)
-
-            executed = 0
-            for call in function_calls:
-                arguments = dict(call.args or {})
-                key = f"{call.name}:{json.dumps(arguments, sort_keys=True, default=str)}"
-                if key in seen or calls >= self.max_tool_calls:
-                    result: object = {
-                        "error": "repeated call ignored"
-                        if key in seen
-                        else "tool-call limit reached"
-                    }
-                else:
-                    seen.add(key)
-                    calls += 1
-                    executed += 1
-                    if tools is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProviderError(f"{provider.key}: time budget exhausted")
+            specs = TOOL_SPECS if calls < self.max_tool_calls else None
+            reply = provider.complete(
+                system, turn, specs, timeout=min(CALL_TIMEOUT, remaining)
+            )
+            if reply.tool_calls:
+                turn.append({"role": "assistant", "tool_calls": reply.tool_calls})
+                executed = 0
+                for call in reply.tool_calls:
+                    key = f"{call.name}:{json.dumps(call.arguments, sort_keys=True, default=str)}"
+                    if key in seen or calls >= self.max_tool_calls:
+                        result: object = {
+                            "error": "repeated call ignored"
+                            if key in seen
+                            else "tool-call limit reached"
+                        }
+                    else:
+                        seen.add(key)
+                        calls += 1
+                        executed += 1
                         tools.append(call.name)
-                    result = execute_tool(call.name, arguments)
-                    allowed.update(collect_urls(result))
-                contents.append(
-                    types.Content(
-                        role="user",
-                        parts=[
-                            types.Part.from_function_response(
-                                name=call.name, response={"result": result}
-                            )
-                        ],
+                        result = execute_tool(call.name, call.arguments)
+                        allowed_urls.update(collect_urls(result))
+                        allowed_emails.update(collect_emails(result))
+                        if isinstance(result, dict) and result.get("ambiguous"):
+                            ambiguous.append(result)
+                    turn.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.id,
+                            "name": call.name,
+                            "content": json.dumps(result, ensure_ascii=False, default=str),
+                        }
                     )
-                )
+                if calls >= self.max_tool_calls or executed == 0:
+                    return self._final_answer(
+                        provider, turn, system, language, deadline, ambiguous
+                    )
+                continue
 
-            if calls >= self.max_tool_calls or executed == 0:
-                return self._final_answer(contents, language)
+            text = (reply.text or "").strip()
+            if not text:
+                raise ProviderError(f"{provider.key}: empty response")
+            if has_foreign_script(text):
+                raise ProviderError(f"{provider.key}: reply is in an unsupported script")
+            return TurnResult(text, provider.key, ambiguous)
 
-    def _final_answer(self, contents: list[types.Content], language: str = "en") -> str:
+    def _final_answer(
+        self,
+        provider,
+        turn: list[dict],
+        system: str,
+        language: str,
+        deadline: float,
+        ambiguous: list[dict],
+    ) -> TurnResult:
         """Ask for a closing answer without tools once the budget is spent."""
-        contents.append(types.Content(role="user", parts=[types.Part(text=FINAL_NUDGE)]))
-        response = self._generate(contents, with_tools=False, language=language)
-        return (_text(response) if response is not None else "") or FRIENDLY_ERROR
+        turn.append(user_message(FINAL_NUDGE))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProviderError(f"{provider.key}: time budget exhausted")
+        reply = provider.complete(system, turn, None, timeout=min(CALL_TIMEOUT, remaining))
+        text = (reply.text or "").strip()
+        if not text:
+            raise ProviderError(f"{provider.key}: empty response")
+        if has_foreign_script(text):
+            raise ProviderError(f"{provider.key}: reply is in an unsupported script")
+        return TurnResult(text, provider.key, ambiguous)
 
-    def _generate(self, contents: list[types.Content], with_tools: bool, language: str = "en"):
-        """Call the main model, retrying once, then each fallback model in order."""
-        generation_config = types.GenerateContentConfig(
-            system_instruction=_system_instruction(self.system_prompt, language),
-            temperature=0.3,
-            tools=TOOLS if with_tools else None,
-        )
-        response = self._call(self.model, contents, generation_config, attempts=2)
-        for model in self.fallback_models:
-            if response is not None:
-                break
-            logger.warning("model %s failed, trying fallback %s", self.model, model)
-            response = self._call(model, contents, generation_config, attempts=1)
-        return response
+    def _available(self) -> list:
+        """The providers not dropped for this process and not cooling down."""
+        now = time.monotonic()
+        return [
+            provider
+            for provider in self.providers
+            if provider.key not in self._dropped
+            and self._cooldown.get(provider.key, 0.0) <= now
+        ]
 
-    def _call(self, model: str, contents: list[types.Content], generation_config, attempts: int):
-        """Call one model, retrying while the error is transient."""
-        request = {"model": model, "contents": contents, "config": generation_config}
-        for attempt in range(1, attempts + 1):
-            try:
-                return self.client.models.generate_content(**request)
-            except genai_errors.APIError as exc:
-                if attempt < attempts and _is_retryable(exc):
-                    logger.warning("model call failed (%s), retrying once", exc)
-                    time.sleep(RETRY_DELAY)
-                    continue
-                logger.error("model call failed: %s", exc)
-                return None
-            except Exception as exc:  # network errors and SDK quirks
-                logger.error("model call failed: %s", exc)
-                return None
-        return None
+    def _record_failure(self, provider, exc: ProviderError) -> None:
+        """Drop a missing model for the process; cool a rate-limited one for a minute."""
+        if exc.status in DROP_STATUS:
+            self._dropped.add(provider.key)
+        elif exc.status in COOLDOWN_STATUS:
+            self._cooldown[provider.key] = time.monotonic() + COOLDOWN_SECONDS
 
 
-def _text(response) -> str:
-    """Read the text of a model response, tolerating responses without text."""
-    try:
-        return (response.text or "").strip()
-    except (ValueError, AttributeError):
-        return ""
-
-
-def _is_retryable(exc: genai_errors.APIError) -> bool:
-    """True for rate limits and transient server errors."""
-    code = getattr(exc, "code", None)
-    return code in RETRYABLE_STATUS or "429" in str(exc)
-
-
-def _fallback_chain(main: str, models: list[str] | None) -> list[str]:
-    """The models to try after the main one, in order, without blanks or repeats."""
-    chain: list[str] = []
-    for value in models or []:
-        model = (value or "").strip()
-        if model and model != main and model not in chain:
-            chain.append(model)
-    return chain
-
-
-def _system_instruction(base: str, language: str) -> str:
-    """Add the per-message language rule to the system prompt."""
+def _system_prompt(template: str, day, language: str) -> str:
+    """Render the prompt for this turn and add the per-message language rule."""
+    context = terms.context_line(day)
+    rendered = render_prompt(template, day, context)
     name = LANGUAGE_NAMES.get(language, LANGUAGE_NAMES["en"])
-    return f"{base}\n\n{LANGUAGE_RULE.format(name=name)}"
+    return f"{rendered}\n\n{LANGUAGE_RULE.format(name=name)}"

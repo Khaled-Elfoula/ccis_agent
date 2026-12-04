@@ -13,7 +13,7 @@ stored page with a source or profile link.
 - **College info / programs** ✓ — departments, degree programs, admission requirements and steps, transfer
   and regulations, answered from the stored college pages (`search_kb`).
 - **Academic calendar and important dates** ✓ — add/drop, withdrawals, postponing, excuses, exams and
-  holidays, each with its status and a source link.
+  holidays, each with its status and a source link, placed in the term that is actually running.
 - **Courses** ✓ — **SWE only**: the SE department catalog, 82 courses (`هاب` / SWE codes), credit hours,
   prerequisites, co-requisites and description.
 - **Doctor info** ✓ — name, rank, department, email, office (building + room, e.g. `31|2115`), profile link,
@@ -32,15 +32,18 @@ Python 3.11+.
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env      # then fill in the three required values
+cp .env.example .env      # then fill in the token, the Gemini key and the model list
 ```
 
 | Setting | Meaning |
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | Bot token from BotFather |
-| `GEMINI_API_KEY` | Google AI Studio key |
-| `MODEL` | A current Gemini Flash-class model name |
-| `MODEL_FALLBACKS` | Models tried in order when the main one fails; defaults to `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-3.6-flash`, `Gemini 4 Hydrogen` |
+| `GEMINI_API_KEY` | Google AI Studio key, for the Gemini fallbacks |
+| `MODELS` | Gemini models tried in order; defaults to `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-3.6-flash`, `Gemini 4 Hydrogen` |
+| `PRIMARY_PROVIDER_API_KEY` | Key for the primary gateway; when set, it leads the chain |
+| `PRIMARY_PROVIDER_BASE_URL` | Gateway base URL, default `https://ai-gateway.seai-x.com/inference/v1` |
+| `PRIMARY_PROVIDER_MODEL` | Gateway model, default `DeepSeek-V4.1-Flash` |
+| `PRIMARY_PROVIDER_LAST` | `1` puts the gateway after the Gemini models, for a gateway that cannot call tools |
 | `MAX_TOOL_CALLS` | Tool calls per user message, default 4 |
 | `HISTORY_MESSAGES` | Messages kept per chat in memory, default 10 |
 | `STALE_AFTER_DAYS` | After this many days a result is flagged as possibly changed, default 30 |
@@ -89,23 +92,34 @@ It prints the exact `git add -f`, `git commit` and `git push` commands; it does 
 python -m pytest -q
 ```
 
-The suite runs offline: the model is replaced by a scripted fake, and every scraper test uses saved HTML
-fixtures. The calendar, academic-movements and course-catalog parsers are tested against
+The suite runs offline: every model is replaced by a scripted fake provider, and every scraper test uses
+saved HTML fixtures. The calendar, academic-movements and course-catalog parsers are tested against
 `tests/fixtures/calendar/current.html`, `tests/fixtures/deadlines/academic_table.html` and
 `tests/fixtures/catalog/se_course_catalog.html`.
+
+Two scripts check what the suite cannot. `behavior_check.py` needs no key and no network; `check_models.py`
+needs the keys and a network, and tells you which models in the chain can serve a turn.
+
+```bash
+python scripts/behavior_check.py   # prompt, term context, tools and answer guards, no network
+python scripts/check_models.py     # each model in the chain: text answer and a tool call
+```
 
 ## Layout
 
 | Path | What it holds |
 |---|---|
-| `agent/loop.py` | The tool-calling loop, stop rules, retries and the fallback model chain |
+| `agent/loop.py` | The tool-calling loop, stop rules, the turn budget and the provider chain |
+| `agent/llm/` | Provider-neutral types and tool specs, plus the Gemini and OpenAI-compatible providers |
 | `agent/tools.py` | `search_kb`, `list_programs`, `get_calendar`, `find_contact`, `get_office_hours`, `find_course`, `list_courses`, `draft_email`, `handoff` |
-| `agent/prompts.py` | Loads the system prompt from the marked block in `agent.md` |
-| `agent/names.py`, `agent/arabic.py` | Arabic normalization and faculty name matching |
+| `agent/prompts.py` | Loads the system prompt from the marked block in `agent.md`, fills `{today}` and `{term_context}` |
+| `agent/terms.py` | The academic term in progress, computed from the stored calendar |
+| `agent/answer.py` | The answer guards: invented links, unknown emails, hidden ambiguity |
+| `agent/names.py`, `agent/arabic.py` | Arabic normalization and the layered faculty name resolver |
 | `bot/telegram.py` | Telegram adapter, rate limit, reply splitting, turn logging |
 | `scrapers/` | One module per source plus the refresh command |
 | `db/schema.sql` | `pages`, `chunks`, `faculty`, `office_hours`, `calendar_events`, `academic_deadlines`, `courses`, `programs` |
-| `scripts/` | Data reports, email filling and `prepare_deploy.py` |
+| `scripts/` | `prepare_deploy.py`, `check_models.py`, `behavior_check.py` and `resume_profiles.py` |
 | `spec.md`, `agent.md` | The specification and the runtime system prompt |
 
 ## Data notes

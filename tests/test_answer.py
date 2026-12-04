@@ -1,6 +1,6 @@
 """Tests for cleaning the model's final answer."""
 
-from agent.answer import clean_answer, collect_urls
+from agent.answer import clean_answer, collect_emails, collect_urls, guard_emails
 
 
 def test_clean_answer_removes_an_invented_url():
@@ -48,3 +48,31 @@ def test_collect_urls_walks_nested_results():
         "https://faculty.ksu.edu.sa/ar/x",
         "https://a.ksu.edu.sa",
     }
+
+
+def test_collect_emails_lowercases_nested_results():
+    found = collect_emails({"faculty": {"email": "SalahMadi@KSU.edu.sa"}, "items": ["a@b.co"]})
+    assert found == {"salahmadi@ksu.edu.sa", "a@b.co"}
+
+
+def test_guard_emails_replaces_a_sentence_with_an_unknown_email():
+    answer = "بريده other@example.com. وهو أستاذ في القسم."
+    assert guard_emails(answer, set(), "ar") == "لا أملك هذا البريد الإلكتروني. وهو أستاذ في القسم."
+
+
+def test_guard_emails_keeps_the_email_a_tool_returned():
+    email = "salahmadi@ksu.edu.sa"
+    answer = f"بريده {email}."
+    assert guard_emails(answer, collect_emails({"email": email}), "ar") == answer
+
+
+def test_guard_emails_replaces_only_the_unknown_sentence():
+    answer = "a@ksu.edu.sa is the first. other@example.com is the second."
+    assert (
+        guard_emails(answer, {"a@ksu.edu.sa"}, "en")
+        == "a@ksu.edu.sa is the first. I don't have that email."
+    )
+
+
+def test_guard_emails_leaves_text_without_an_email_alone():
+    assert guard_emails("no address here.", set()) == "no address here."

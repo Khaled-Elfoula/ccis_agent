@@ -1,4 +1,18 @@
-"""Arabic-aware name normalization and faculty name matching (spec.md section 8)."""
+"""Arabic-aware name normalization and the layered faculty name resolver.
+
+The resolver answers a name in layers, in order:
+  L1 exact   - every query token is a token of the person's name, and the query
+               has at least two tokens
+  L2 partial - every query token equals, is a prefix of, or shares the consonant
+               skeleton of a token of the name
+  L3 fuzzy   - Latin spelling similarity of 85 or more over the transliterated
+               names, the usernames and the email local parts
+  L4 none    - nothing matched
+
+L1 and L2 return every person who matches and never pick one out of several.
+L3 is always flagged as not confirmed. A single-token query always runs L2 over
+every person, so a family name returns everyone who shares it.
+"""
 
 import json
 import re
@@ -10,12 +24,7 @@ from rapidfuzz import fuzz
 from agent.arabic import normalize_arabic
 
 THRESHOLD = 85.0
-RUNNER_UP_GAP = 5.0
-# Below this the query is not a person we know: no match beats a guess.
-CANDIDATE_FLOOR = 50.0
-# How close a query's family name must be to one of a candidate's tokens.
-FAMILY_TOKEN_RATIO = 75.0
-MAX_CANDIDATES = 3
+DISPLAY_CAP = 20
 OVERRIDES_PATH = Path(__file__).resolve().parent.parent / "data" / "name_overrides.json"
 
 ARABIC_TITLES = frozenset({"أ.د", "أ.م.د", "د", "أ"})
@@ -23,6 +32,9 @@ LATIN_TITLES = frozenset({"dr", "prof", "professor"})
 _PUNCTUATION = re.compile(r"[^\w\s]+", re.UNICODE)
 _WHITESPACE = re.compile(r"\s+")
 _JOINERS = str.maketrans("", "", "-'\u2019\u02bc`")
+_ARABIC_LETTER = re.compile(r"[\u0621-\u064A]")
+_REPEATS = re.compile(r"(.)\1+")
+_VOWELS = str.maketrans("", "", "aeiou")
 
 # Tokens that only join name parts ("Sami bin Salih", "سامي بن صالح") and identify nobody.
 NAME_SEPARATORS = frozenset({"bin", "ibn", "ben", "bint", "بن", "ابن", "بنت"})
@@ -65,6 +77,29 @@ TOKEN_ALIASES = {
     "abdel": "abd",
     "abdol": "abd",
     "abdal": "abd",
+}
+
+# A deterministic Arabic-to-Latin transliteration. Short vowels are not written in
+# Arabic, so the result is a consonant skeleton the fuzzy layer compares against.
+_AR2LAT = str.maketrans(
+    {
+        "ا": "a", "أ": "a", "إ": "a", "آ": "a", "ٱ": "a",
+        "ب": "b", "ت": "t", "ث": "th", "ج": "j", "ح": "h", "خ": "kh",
+        "د": "d", "ذ": "dh", "ر": "r", "ز": "z", "س": "s", "ش": "sh",
+        "ص": "s", "ض": "d", "ط": "t", "ظ": "z", "ع": "a", "غ": "gh",
+        "ف": "f", "ق": "q", "ك": "k", "ل": "l", "م": "m", "ن": "n",
+        "ه": "h", "و": "w", "ي": "y", "ى": "a", "ة": "h", "ء": "a",
+        "ئ": "a", "ؤ": "a", "ھ": "h", "ی": "y", "ک": "k",
+    }
+)
+
+# Consonant skeletons that stand for a known Latin spelling of the same name.
+LATIN_ALIASES = {
+    "ahmd": "ahmad",
+    "mhmd": "muhammad",
+    "sad": "saad",
+    "swd": "saud",
+    "smy": "sami",
 }
 
 
@@ -149,108 +184,197 @@ def name_key(text: str) -> str:
     return " ".join(match_tokens(text))
 
 
-def _edges_match(query: list[str], candidate: list[str]) -> bool:
-    """True when the first and last folded tokens are identical."""
-    if not query or not candidate:
+def transliterate(token: str) -> str:
+    """A deterministic Arabic-to-Latin transliteration of one token."""
+    return token.translate(_AR2LAT)
+
+
+def _collapse(token: str) -> str:
+    """Collapse a doubled letter, so Sarra and Sara compare as one."""
+    return _REPEATS.sub(r"\1", token)
+
+
+def _latin(token: str) -> str:
+    """A Latin form of a folded token: transliterated, respelled and aliased."""
+    if _ARABIC_LETTER.search(token):
+        token = transliterate(token)
+    token = _fold_spelling(token)
+    return LATIN_ALIASES.get(token, token)
+
+
+def latin_tokens(row: dict) -> list[str]:
+    """The Latin token list a person can be matched on: name, username and email."""
+    tokens: list[str] = []
+    for value in (row.get("name_ar"), row.get("name_en")):
+        tokens.extend(_latin(token) for token in match_tokens(value or ""))
+    for value in (row.get("username"), (row.get("email") or "").split("@")[0]):
+        tokens.extend(_latin(token) for token in match_tokens(value or ""))
+    return [token for token in tokens if token]
+
+
+_LETTER_FOLD = str.maketrans({"a": "", "e": "", "o": "", "u": "w", "i": "y"})
+
+
+def _skeleton(token: str) -> str:
+    """The consonant shape of a Latin token, keeping its first letter.
+
+    Arabic writes no short vowels, so a transliterated name loses them. A doubled
+    letter is collapsed first (Sarra == Sara), u and i fold to the letters Arabic
+    writes (و and ي), and the first letter is kept because it separates names that
+    differ only there: Ahmed (احمد) is "ahmd" while Hamad (حمد) is "hmd".
+    """
+    if not token:
+        return ""
+    token = _collapse(token)
+    return token[0] + token[1:].translate(_LETTER_FOLD)
+
+
+@dataclass
+class Resolution:
+    """The people a query resolved to, the layer that found them and the full count."""
+
+    rows: list[dict] = field(default_factory=list)
+    layer: str | None = None
+    total: int = 0
+
+    @property
+    def ambiguous(self) -> bool:
+        """True when more than one person matched."""
+        return self.total > 1
+
+    @property
+    def confirmed(self) -> bool:
+        """True when the layer is exact, partial or an override, never fuzzy."""
+        return self.layer in ("exact", "partial", "override")
+
+
+def _spelling_only(rest: str) -> bool:
+    """True when the rest of a word is only a spelling mark, not another word."""
+    return bool(rest) and all(char in "ءأإآاىةه" for char in rest)
+
+
+def _contained(query_token: str, tokens: list[str], latin: bool = False) -> bool:
+    """True when a query token is the same word as a name token.
+
+    The comparison accepts an exact token, a spelling-only tail (السرا == السراء)
+    and the same consonant skeleton, which is how a Latin spelling meets an Arabic
+    name (alsadhan == السدحان). A Latin query also matches a prefix of three
+    letters or more (ahmad == ahmadi); an Arabic query does not, so a short Arabic
+    stem never pulls in an unrelated name.
+    """
+    skeleton = _skeleton(query_token)
+    for token in tokens:
+        if query_token == token:
+            return True
+        if latin and len(query_token) >= 3 and token.startswith(query_token):
+            return True
+        if token.startswith(query_token) and _spelling_only(token[len(query_token) :]):
+            return True
+        if query_token.startswith(token) and _spelling_only(query_token[len(token) :]):
+            return True
+        if skeleton and _skeleton(token) == skeleton:
+            if len(skeleton) >= 3 or (len(query_token) >= 4 and len(token) >= 4):
+                return True
+    return False
+
+
+def _variants(token: str) -> set[str]:
+    """The spellings of a token the fuzzy layer compares: plain, undoubled, skeleton."""
+    variants = {token, _collapse(token)}
+    skeleton = _skeleton(token)
+    if len(skeleton) >= 3:
+        variants.add(skeleton)
+    return variants
+
+
+def _similarity(left: str, right: str) -> float:
+    """The best spelling similarity between two folded tokens."""
+    return max(fuzz.ratio(a, b) for a in _variants(left) for b in _variants(right))
+
+
+def _fuzzy(query_tokens: list[str], tokens: list[str]) -> bool:
+    """True when every query token has a name token at the similarity threshold."""
+    if not tokens:
         return False
-    return query[0] == candidate[0] and query[-1] == candidate[-1]
-
-
-@dataclass
-class Candidate:
-    """A faculty row with its similarity score and the tokens that produced it."""
-
-    score: float
-    row: dict
-    tokens: list[str] = field(default_factory=list)
-
-
-@dataclass
-class Match:
-    """Result of a name lookup: one confident row, or candidates to choose from."""
-
-    accepted: dict | None = None
-    candidates: list[dict] = field(default_factory=list)
-
-
-def _row_token_lists(row: dict) -> list[list[str]]:
-    """The folded token lists a faculty row can be matched on."""
-    names = []
-    for key in ("name_ar", "name_en"):
-        tokens = match_tokens(row.get(key) or "")
-        if tokens:
-            names.append(tokens)
-    return names
-
-
-def _family_name_matches(family: str, tokens: list[str]) -> bool:
-    """True when the query's family name matches one of the candidate's tokens."""
-    return any(fuzz.ratio(family, token) >= FAMILY_TOKEN_RATIO for token in tokens)
-
-
-def _best_candidate(query_key: str, row: dict) -> Candidate:
-    """Score a row on both its names, keeping the tokens of the better one.
-
-    Two names are only compared when they share a folded token, and, once the query
-    carries a family name, when that family name matches too. Otherwise the score would
-    just measure how many letters two unrelated names happen to have in common, and a
-    shared first name alone would make a stranger look like a candidate.
-    """
-    query_tokens = query_key.split()
-    query_set = set(query_tokens)
-    best = Candidate(0.0, row)
-    for tokens in _row_token_lists(row):
-        if not query_set & set(tokens):
-            continue
-        if len(query_tokens) > 1 and not _family_name_matches(query_tokens[-1], tokens):
-            continue
-        score = fuzz.token_set_ratio(query_key, " ".join(tokens))
-        if score > best.score:
-            best = Candidate(score, row, tokens)
-    return best
-
-
-def score_row(query: str, row: dict) -> float:
-    """Best token-set similarity between a query and a row's Arabic or English name."""
-    return _best_candidate(name_key(query), row).score
-
-
-def match_faculty(
-    query: str,
-    rows: list[dict],
-    threshold: float = THRESHOLD,
-    gap: float = RUNNER_UP_GAP,
-    limit: int = MAX_CANDIDATES,
-) -> Match:
-    """Match a name against faculty rows, accepting only clear winners.
-
-    A confident match is accepted. Anything scoring at or above CANDIDATE_FLOOR but
-    not confident enough to accept comes back as candidates to confirm with the user,
-    never as an answer. Below CANDIDATE_FLOOR the query matches nobody.
-    """
-    key = name_key(query)
-    if not key or not rows:
-        return Match()
-    query_tokens = key.split()
-
-    scored = sorted(
-        (_best_candidate(key, row) for row in rows),
-        key=lambda candidate: candidate.score,
-        reverse=True,
+    return all(
+        max(_similarity(token, candidate) for candidate in tokens) >= THRESHOLD
+        for token in query_tokens
     )
-    scored = [candidate for candidate in scored if candidate.score >= CANDIDATE_FLOOR]
-    if not scored:
-        return Match()
 
-    best = scored[0]
-    runner_up = scored[1].score if len(scored) > 1 else 0.0
-    if (
-        best.score >= threshold
-        and _edges_match(query_tokens, best.tokens)
-        and best.score - runner_up >= gap
-    ):
-        return Match(accepted=best.row)
-    return Match(candidates=[candidate.row for candidate in scored[:limit]])
+
+def _unique(rows: list[dict]) -> list[dict]:
+    """Drop duplicate rows, keeping the first, and order them by name."""
+    seen: set[object] = set()
+    unique: list[dict] = []
+    for row in rows:
+        key = row.get("username") or id(row)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(row)
+    return sorted(
+        unique,
+        key=lambda row: (
+            normalize_name(row.get("name_ar") or row.get("name_en") or ""),
+            str(row.get("username") or ""),
+        ),
+    )
+
+
+def _resolution(rows: list[dict], layer: str) -> Resolution:
+    """Cap the display list at DISPLAY_CAP while keeping the full count."""
+    ordered = _unique(rows)
+    return Resolution(ordered[:DISPLAY_CAP], layer, len(ordered))
+
+
+def resolve(query: str, rows: list[dict], overrides: dict[str, str] | None = None) -> Resolution:
+    """Resolve a name to everyone it matches, by the exact, partial and fuzzy layers."""
+    text = normalize_name(query)
+    if not text or not rows:
+        return Resolution()
+    if overrides:
+        username = overrides.get(text)
+        if username:
+            row = next((item for item in rows if item.get("username") == username), None)
+            if row is not None:
+                return Resolution([row], "override", 1)
+
+    query_tokens = match_tokens(query)
+    if not query_tokens:
+        return Resolution()
+    latin_query = any(char.isascii() and char.isalpha() for char in text)
+
+    if latin_query:
+        table = [(row, latin_tokens(row)) for row in rows]
+    else:
+        table = [(row, match_tokens(row.get("name_ar") or "")) for row in rows]
+
+    if len(query_tokens) >= 2:
+        exact = [
+            row
+            for row, tokens in table
+            if tokens and all(token in tokens for token in query_tokens)
+        ]
+        if exact:
+            return _resolution(exact, "exact")
+
+    partial = [
+        row
+        for row, tokens in table
+        if tokens and all(_contained(token, tokens, latin=latin_query) for token in query_tokens)
+    ]
+    if partial:
+        return _resolution(partial, "partial")
+
+    fuzzy_tokens = [_latin(token) for token in query_tokens]
+    fuzzy = [
+        row
+        for row in rows
+        if _fuzzy(fuzzy_tokens, latin_tokens(row))
+    ]
+    if fuzzy:
+        return _resolution(fuzzy, "fuzzy")
+    return Resolution()
 
 
 def load_overrides(path: str | Path | None = None) -> dict[str, str]:
