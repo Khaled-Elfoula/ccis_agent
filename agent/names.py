@@ -31,7 +31,7 @@ ARABIC_TITLES = frozenset({"أ.د", "أ.م.د", "د", "أ"})
 LATIN_TITLES = frozenset({"dr", "prof", "professor"})
 _PUNCTUATION = re.compile(r"[^\w\s]+", re.UNICODE)
 _WHITESPACE = re.compile(r"\s+")
-_JOINERS = str.maketrans("", "", "-'\u2019\u02bc`")
+_JOINERS = str.maketrans("", "", "-'\u2019\u02bc`\u0640")
 _ARABIC_LETTER = re.compile(r"[\u0621-\u064A]")
 _REPEATS = re.compile(r"(.)\1+")
 _VOWELS = str.maketrans("", "", "aeiou")
@@ -45,7 +45,6 @@ MIN_ARTICLE_STEM = 3
 NOT_ARTICLES = frozenset({"allah", "ullah", "ali", "alaa"})
 # "Abdul" / "Abdel" / "Abdol" fused to the rest of the name: "Abdulrahman" == "Abdul Rahman".
 FUSED_ABD = ("abdul", "abdel", "abdol", "abdal")
-
 # Spelling variants of one name, folded to a single form.
 # Saud (سعود) is deliberately absent: it is a different name from Saad (سعد).
 TOKEN_ALIASES = {
@@ -212,6 +211,21 @@ def latin_tokens(row: dict) -> list[str]:
     return [token for token in tokens if token]
 
 
+def name_nospace(text: str | None) -> str:
+    """The normalized name with every space removed, for the contains layer."""
+    return normalize_name(text or "").replace(" ", "")
+
+
+def latin_name(text: str | None) -> str:
+    """A deterministic Latin form of a whole name, tokens joined by one space."""
+    return " ".join(_latin(token) for token in match_tokens(text or "") if token)
+
+
+def latin_nospace(text: str | None) -> str:
+    """The Latin form with every space removed, for the contains layer."""
+    return latin_name(text).replace(" ", "")
+
+
 _LETTER_FOLD = str.maketrans({"a": "", "e": "", "o": "", "u": "w", "i": "y"})
 
 
@@ -236,6 +250,7 @@ class Resolution:
     rows: list[dict] = field(default_factory=list)
     layer: str | None = None
     total: int = 0
+    certain: bool = False
 
     @property
     def ambiguous(self) -> bool:
@@ -244,8 +259,8 @@ class Resolution:
 
     @property
     def confirmed(self) -> bool:
-        """True when the layer is exact, partial or an override, never fuzzy."""
-        return self.layer in ("exact", "partial", "override")
+        """True for exact, partial, override, or a contains match on a whole name run."""
+        return self.certain or self.layer in ("exact", "partial", "override")
 
 
 def same_name(left: str, right: str) -> bool:
@@ -318,10 +333,84 @@ def _resolution(rows: list[dict], layer: str) -> Resolution:
     """Cap the display list at DISPLAY_CAP while keeping the full count."""
     ordered = _unique(rows)
     return Resolution(ordered[:DISPLAY_CAP], layer, len(ordered))
+def _resolution(rows: list[dict], layer: str, certain: bool = False) -> Resolution:
+    """Cap the display list at DISPLAY_CAP while keeping the full count."""
+    ordered = _unique(rows)
+    return Resolution(ordered[:DISPLAY_CAP], layer, len(ordered), certain)
+
+
+# Arabic letters the normalizer keeps distinct but a user may type interchangeably.
+_ARABIC_VARIANTS = {
+    "ا": "اأإآٱ",
+    "أ": "اأإآٱ",
+    "إ": "اأإآٱ",
+    "آ": "اأإآٱ",
+    "ٱ": "اأإآٱ",
+    "ي": "يىی",
+    "ى": "يىی",
+    "ی": "يىی",
+    "ك": "كک",
+    "ک": "كک",
+    "ة": "ةه",
+    "ه": "ةه",
+}
+
+
+def _variant_pattern(text: str) -> re.Pattern | None:
+    """A regex that accepts the common Arabic spellings of each letter."""
+    if not _ARABIC_LETTER.search(text):
+        return None
+    parts = []
+    for char in text:
+        variants = _ARABIC_VARIANTS.get(char)
+        parts.append(f"[{variants}]" if variants else re.escape(char))
+    return re.compile("".join(parts))
+
+
+def _whole_run(query_nospace: str, row: dict) -> bool:
+    """True when the query is a whole token, or a whole run of tokens, of this person."""
+    tokens = normalize_name(row.get("name_ar") or row.get("name_en") or "").split()
+    for start in range(len(tokens)):
+        run = ""
+        for token in tokens[start:]:
+            run += token
+            if run == query_nospace:
+                return True
+            if len(run) >= len(query_nospace):
+                break
+    return False
+
+
+def _contains_matches(query: str, rows: list[dict]) -> tuple[list[dict], bool]:
+    """The contains layer: every person whose stored no-space form holds the query.
+
+    The query must hold at least three letters. It is compared with the stored
+    name_nospace, the Latin no-space form, and a variant regex; every match is returned.
+    The result is certain only when the query is a whole token, or a whole run of tokens,
+    of exactly one person (عبدالملك against عبد الملك).
+    """
+    query_nospace = normalize_name(query).replace(" ", "")
+    if len(re.sub(r"[^\w]", "", query_nospace)) < 3:
+        return [], False
+    query_latin = latin_nospace(query)
+    pattern = _variant_pattern(query_nospace)
+    matched: list[dict] = []
+    for row in rows:
+        name = row.get("name_ar") or row.get("name_en") or ""
+        stored = row.get("name_nospace") or name_nospace(name)
+        stored_latin = row.get("name_latin_nospace") or latin_nospace(name)
+        if query_nospace and query_nospace in stored:
+            matched.append(row)
+        elif query_latin and query_latin in stored_latin:
+            matched.append(row)
+        elif pattern is not None and pattern.search(stored):
+            matched.append(row)
+    certain = len(matched) == 1 and _whole_run(query_nospace, matched[0])
+    return matched, certain
 
 
 def resolve(query: str, rows: list[dict], overrides: dict[str, str] | None = None) -> Resolution:
-    """Resolve a name to everyone it matches, by the exact, partial and fuzzy layers."""
+    """Resolve a name to everyone it matches, by the exact, partial, contains and fuzzy layers."""
     text = normalize_name(query)
     if not text or not rows:
         return Resolution()
@@ -358,6 +447,10 @@ def resolve(query: str, rows: list[dict], overrides: dict[str, str] | None = Non
     ]
     if partial:
         return _resolution(partial, "partial")
+
+    contains, certain = _contains_matches(query, rows)
+    if contains:
+        return _resolution(contains, "contains", certain)
 
     fuzzy_tokens = [_latin(token) for token in query_tokens]
     fuzzy = [

@@ -218,6 +218,12 @@ def test_find_contact_unknown_and_empty_names(directory):
     assert find_contact("   ", db_path=directory) == {"error": "empty name"}
 
 
+def test_find_contact_asks_for_a_longer_name_when_the_query_is_two_letters(directory):
+    result = find_contact("مح", db_path=directory)
+    assert result["error"] == "name too short"
+    assert "longer name" in result["message"]
+
+
 def test_find_contact_on_an_empty_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(tools_module, "load_overrides", lambda: {})
     path = tmp_path / "empty.sqlite"

@@ -175,12 +175,56 @@ def test_sharing_only_the_first_name_finds_nobody():
     assert result.layer is None
     assert result.rows == []
 
-def test_a_latin_prefix_is_not_the_same_name():
+def test_a_latin_prefix_stays_a_fuzzy_candidate():
     """Typing "ahmad" may offer Dr. AlAhmadi as a candidate, never as a match."""
     assert same_name("ahmad", "ahmadi") is False
     result = resolve("ahmad", FACULTY)
     assert result.layer == "fuzzy"
     assert result.confirmed is False
+
+def test_the_contains_layer_joins_a_fused_abd_and_a_split_name():
+    rows = [{"username": "malik", "name_ar": "عبد الملك رحال", "name_en": None}]
+    fused = resolve("عبدالملك", rows)
+    assert fused.layer == "contains"
+    assert fused.total == 1
+    assert fused.confirmed is True
+    assert usernames(fused) == ["malik"]
+
+
+def test_the_contains_layer_splits_a_fused_stored_name():
+    rows = [{"username": "abdullah", "name_ar": "عبدالله السالم", "name_en": None}]
+    result = resolve("عبد الله", rows)
+    assert result.layer == "contains"
+    assert result.total == 1
+    assert result.confirmed is True
+    assert usernames(result) == ["abdullah"]
+
+
+def test_a_contains_match_inside_a_token_stays_unconfirmed():
+    rows = [{"username": "malik", "name_ar": "عبد الملك رحال", "name_en": None}]
+    result = resolve("حال", rows)
+    assert result.layer == "contains"
+    assert result.total == 1
+    assert result.confirmed is False
+
+def test_two_contains_matches_are_listed_and_not_confirmed():
+    rows = [
+        {"username": "one", "name_ar": "عبد الملك رحال", "name_en": None},
+        {"username": "two", "name_ar": "عبد الملك السالم", "name_en": None},
+    ]
+    result = resolve("عبدالملك", rows)
+    assert result.layer == "contains"
+    assert result.total == 2
+    assert result.confirmed is False
+    assert result.total == 2
+    assert result.confirmed is False
+
+
+def test_punctuation_and_a_leading_title_do_not_hide_a_name():
+    result = resolve("أ.د. عبدالملك رحال؟", FACULTY + [
+        {"username": "malik", "name_ar": "عبد الملك رحال", "name_en": None}
+    ])
+    assert "malik" in usernames(result)
 
 
 def test_a_ta_marbuta_keeps_a_name_distinct():

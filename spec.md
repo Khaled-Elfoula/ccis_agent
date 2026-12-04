@@ -148,13 +148,28 @@ CREATE TABLE faculty (          -- one row per person; username is the join key
   id INTEGER PRIMARY KEY,
   username TEXT UNIQUE NOT NULL,   -- from faculty.ksu.edu.sa/ar/<username>
   name_ar TEXT, name_en TEXT, name_norm TEXT,
+  name_nospace TEXT,              -- name_norm with every space removed
+  name_latin TEXT, name_latin_nospace TEXT,  -- deterministic transliteration
   rank TEXT, department TEXT,     -- CS | IT | CE | SE | IS
   building TEXT, room TEXT,       -- CCIS list shows "31|2115" = building|room
+  building_inferred INTEGER, building_reason TEXT,
   email TEXT,
   email_source TEXT,              -- 'scraped' | 'derived' | 'derived_unverified'
+  email_origin TEXT,              -- 'directory' | 'list' | 'profile' | 'username_rule'
+  role TEXT,                      -- 'faculty' | 'admin'
   phone TEXT,
   profile_url TEXT, list_url TEXT,
   scraped_at TEXT NOT NULL
+);
+
+CREATE TABLE directory_people (   -- internal only, never shown to users
+  id INTEGER PRIMARY KEY,
+  identity TEXT NOT NULL,         -- username, else node:<id>, else the normalized name
+  username TEXT, node_id TEXT, name_ar TEXT, name_en TEXT, name_norm TEXT,
+  rank TEXT, job_title TEXT, email TEXT,
+  gender TEXT,                    -- 'male' | 'female', from the stock image only
+  college TEXT NOT NULL,          -- 'main' | 'branch'
+  profile_url TEXT, scraped_at TEXT NOT NULL
 );
 
 CREATE TABLE office_hours (       -- from faculty.ksu.edu.sa profile "الساعات المكتبية"
@@ -242,13 +257,14 @@ All tools return JSON. `search_kb`, `get_calendar`, `find_course` and `list_prog
 
 **Faculty identity.** The join key is the `username` in the faculty profile URL. CCIS list pages link to profiles in several shapes (`fac.ksu.edu.sa/<u>`, `faculty.ksu.edu.sa/ar/<u>`, `.../en/<u>`, `.../ar/<u>/cv/123`); extract it with `(?:fac|faculty)\.ksu\.edu\.sa/(?:(?:ar|en)/)?([A-Za-z0-9_.-]+)`.
 
-**Name matching** (CCIS names are not always accurate). `agent/names.py` resolves a query in layers, in order, and returns `Resolution(rows, layer, total)` with `ambiguous` (`total > 1`) and `confirmed` (`exact`, `partial` and `override` only):
+**Name matching** (CCIS names are not always accurate). `agent/names.py` resolves a query in layers, in order, and returns `Resolution(rows, layer, total)` with `ambiguous` (`total > 1`) and `confirmed` (`exact`, `partial`, `override`, or a `contains` match on a whole name run):
 - `exact` — every query token is a token of the name and the query has at least two tokens.
-- `partial` — every query token equals, is a prefix of, or shares the consonant skeleton of a name token. A single-token query runs this layer over everyone, so a family name returns everyone who shares it.
+- `partial` — every query token equals or shares the consonant skeleton of a name token. A single-token query runs this layer over everyone, so a family name returns everyone who shares it.
+- `contains` — only when the first two layers return nothing. The query's no-space form (at least three letters) is looked up inside `name_nospace`, the Latin no-space form, and a regex for Arabic letter variants. Every match is returned, capped at 20 with the true `total`. It is unconfirmed except when the query is a whole token, or a whole run of tokens, of exactly one person (عبدالملك against عبد الملك).
 - `fuzzy` — Latin spelling similarity of 85 or more (`rapidfuzz.fuzz.ratio` over the token, its undoubled form and its consonant skeleton) across the transliterated Arabic name, `name_en`, the username and the email local part. Always unconfirmed.
 - `override` — `data/name_overrides.json` (`{"name": "username"}`) always wins.
 
-Normalization removes titles (د. / أ.د. / أ. / Dr / Prof), tashkeel, joiner characters, articles (`Al-`, `الأ`) and name separators (`bin`, `بن`), and folds known transliteration variants (`Mohammed`/`Muhammad`, `Ahmed`/`Ahmad`, `Abdul Rahman`/`Abdulrahman`). No layer picks one person out of several, and the display list is capped at 20 rows while `total` keeps the full count.
+Normalization removes titles (د. / أ.د. / أ. / Dr / Prof), tashkeel, tatweel, joiner characters, articles (`Al-`, `الأ`) and name separators (`bin`, `بن`), and folds known transliteration variants (`Mohammed`/`Muhammad`, `Ahmed`/`Ahmad`, `Abdul Rahman`/`Abdulrahman`). Punctuation attached to a token is stripped before matching. No layer picks one person out of several, and the display list is capped at 20 rows while `total` keeps the full count. A query shorter than three letters asks for a longer name; more than 20 matches report the exact count and ask for the first name or department.
 
 **Office hours** (read-only, never books):
 1. If the faculty member has rows in `office_hours`, return them, optionally filtered to one day, without `source_url` or `scraped_at`. Rows whose times cannot be read (bad `HH:MM`, or end not after start) are not reported; `unreadable_rows` counts them.
@@ -263,7 +279,7 @@ Normalization removes titles (د. / أ.د. / أ. / Dr / Prof), tashkeel, joiner 
 
 **Programmes.** `list_programs` reads the `programs` table, one row per programme from the bachelor, master and PhD pages. It returns every matching programme with its degree, department, name and source, and filters by `level` (`bachelor`, `master`, `phd`) and `department` (`CS`, `CE`, `IT`, `SE`, `IS`, `shared`). Admission conditions are returned only when `include_requirements` is true. A question about what the college offers, or about one department's or level's programmes, must use this tool rather than `search_kb`; the agent lists every row the tool returns, never just one.
 
-**Email provenance (internal only).** `faculty.email_source` records where each address came from: `scraped` (read off the profile page), `derived` (built as `username@ksu.edu.sa` from the username, not confirmed on the page), `derived_unverified` (the same, but the profile page returned 403/404). The column serves the refresh logic only: a scraped email always wins over a stored derived one, and a profile fetch that finds no email keeps the stored address and its label. No tool returns the label, no prompt mentions it and no answer says where an email came from; the tools return the email alone.
+**Email provenance (internal only).** `faculty.email_source` records whether an address is `scraped` or `derived` (built as `username@ksu.edu.sa`), with `derived_unverified` kept for an old row the profile could not confirm. `faculty.email_origin` names the first source that produced it: `directory`, `list`, `profile` or `username_rule`. The chain stops at the first hit in that order, and when two sources disagree the directory wins over the list page, which wins over the profile page, which wins over the username rule. A personal address is never replaced by a department or role mailbox, and an address is never built from a name. The columns serve the refresh logic only: no tool returns them, no prompt mentions them and no answer says where an email came from.
 
 ## 9. Agent loop
 
@@ -334,9 +350,8 @@ one turn on one provider:
 
 Allowed hosts: `ccis.ksu.edu.sa`, `cs.ksu.edu.sa`, `fac.ksu.edu.sa`, `faculty.ksu.edu.sa`, `dar.ksu.edu.sa`.
 
-**Findings from checking the live pages**
-- On the CCIS list pages the **email is an image** (`email_6.png`), not text. Take the email from the faculty profile page, which shows it as text. Do not guess emails from a username pattern.
-- Office is written `building|room` (for example `31|2115`); some rows are incomplete (`31|`). The profile page shows only a room number. Prefer the CCIS list when it is complete, otherwise the profile, and keep `scraped_at`.
+- The five list pages do not share an email layout. SE writes a real `mailto:` address around the `email_6.png` icon; CS uses `email_7.png` and IT uses `email_4.png`, both around a `mailto:` address. IS has no person address in the HTML: its only `mailto:` is the page's share link, and each person shows an email icon with no address. The official directory (`faculty.ksu.edu.sa/ar/faculty`, college filter 10) shows each person's address as text and is the first source in the chain.
+- Office is written `building|room` (for example `31|2115`); some rows are incomplete (`31|`). The profile page shows only a room number. Prefer the list page when it has a room, then the exact person's cached profile; never take a room from a neighbouring card. Buildings are stored as `06` or `31`, and an inferred building is marked in `building_inferred` with a reason.
 - Profile pages have an office-hours tab (`#working_hours`); the hours table is under `section.working_hours` and 50 people currently have rows.
 - Profile fetches can time out. Use retries with backoff and stop after repeated throttling, keeping the old data.
 - Link shapes vary a lot (see Faculty identity above).
@@ -383,6 +398,7 @@ Never commit `.env`. The database is committed on purpose after a refresh.
 | M6.1 | Degree programmes | The three program pages fill `programs`; `list_programs` returns every bachelor, master and PhD programme by level and department, with admission conditions on request |
 | M6.2 | Provider layer + term context | Tools and messages are written once as provider-neutral types; the primary gateway leads the chain and the Gemini models follow; `{term_context}` puts the academic term in the prompt; `scripts/check_models.py` and `scripts/behavior_check.py` report the chain and the offline behavior |
 | M8 | Hardening + deploy | Failures keep old data; stale results are flagged; rate limit works; `scrapers.run --all` refreshes and prints counts; `scripts/prepare_deploy.py` prepares the database |
+| M8.1 | Faculty data completion + name contains layer | The five pages and the official directory are cached; Phase A inserts every missing person and Phase B verifies the old rows; emails carry an origin; offices and buildings follow the documented rules; `find_contact` gains a contains layer; `scripts/data_check.py` verifies the result |
 | M9 | Eval pass | All acceptance tests below pass |
 
 Each slice is committed separately and tested before the next one starts.

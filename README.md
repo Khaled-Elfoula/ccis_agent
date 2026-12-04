@@ -60,7 +60,16 @@ python -m scrapers.run --deadlines  # only the academic-movements table
 python -m scrapers.run --catalog    # only the SE course catalog
 python -m scrapers.run --programs   # only the three degree-program pages
 python -m scrapers.run --faculty    # faculty lists and profiles (slow; respects throttling)
+python scripts/refresh_faculty.py   # the five lists + the official directory, cached as HTML
+python scripts/m8_sync.py           # Phase A insert-only, then Phase B verify and log changes
+python scripts/data_check.py        # page counts, emails, shared addresses, offices, search columns
 ```
+
+`scripts/refresh_faculty.py` reads `faculty.ksu.edu.sa/robots.txt` first, uses the polite client
+(our User-Agent, one request per second per host, retries with backoff) and caches every page under
+`db/cache/`. `scripts/m8_sync.py` never deletes a person: Phase A only inserts, Phase B logs every
+change to `data/m8_changes.csv`, and a person no longer on a page is only written to
+`data/not_on_page.csv`.
 
 `--all` prints the row count of each table. Scrapers obey `robots.txt`, wait at least one second between
 requests to the same host, cache the raw HTML under `db/cache/`, and keep the old rows when a page fails to
@@ -97,6 +106,10 @@ saved HTML fixtures. The calendar, academic-movements and course-catalog parsers
 `tests/fixtures/calendar/current.html`, `tests/fixtures/deadlines/academic_table.html` and
 `tests/fixtures/catalog/se_course_catalog.html`.
 
+`scripts/data_check.py` is the offline data audit: every department page count equals the database,
+every explicit list or directory email is the stored email (or a logged conflict), no two people share
+a personal email, the known CE office case is correct, and every row has the search columns.
+
 Two scripts check what the suite cannot. `behavior_check.py` runs the offline checks first, then sends
 twenty live messages (insults, out-of-scope questions, injection, safety, ranking, personal data, mixed
 language) and prints each reply with the model that answered. `check_models.py` needs the keys and a
@@ -114,22 +127,20 @@ python scripts/check_models.py     # per model: reachable, key accepted, text, t
 |---|---|
 | `agent/loop.py` | The tool-calling loop, stop rules, the turn budget and the provider chain |
 | `agent/llm/` | Provider-neutral types and tool specs, plus the Gemini and OpenAI-compatible providers |
-| `agent/tools.py` | `search_kb`, `list_programs`, `get_calendar`, `find_contact`, `get_office_hours`, `find_course`, `list_courses`, `draft_email`, `handoff` |
-| `agent/prompts.py` | Loads the system prompt from the marked block in `agent.md`, fills `{today}` and `{term_context}` |
-| `agent/terms.py` | The academic term in progress, computed from the stored calendar |
 | `agent/answer.py` | The answer guards: invented links, unknown emails, hidden ambiguity |
 | `agent/names.py`, `agent/arabic.py` | Arabic normalization and the layered faculty name resolver |
 | `bot/telegram.py` | Telegram adapter, rate limit, reply splitting, turn logging |
 | `scrapers/` | One module per source plus the refresh command |
-| `db/schema.sql` | `pages`, `chunks`, `faculty`, `office_hours`, `calendar_events`, `academic_deadlines`, `courses`, `programs` |
-| `scripts/` | `prepare_deploy.py`, `check_models.py`, `behavior_check.py` and `resume_profiles.py` |
+| `db/schema.sql` | `pages`, `chunks`, `faculty`, `directory_people`, `office_hours`, `calendar_events`, `academic_deadlines`, `courses`, `programs` |
+| `scripts/` | `prepare_deploy.py`, `check_models.py`, `behavior_check.py`, `refresh_faculty.py`, `m8_sync.py`, `data_check.py` and `resume_profiles.py` |
+| `data/` | Audit CSVs from the M8 run: `m8_changes.csv`, `email_conflicts.csv`, `directory_only.csv`, `faculty_unresolved.csv`, `offices_review.csv`, `not_on_page.csv` |
 | `spec.md`, `agent.md` | The specification and the runtime system prompt |
 
 ## Data notes
 
-- Only the URLs in `scrapers/sources.py` are fetched, all on allowed KSU hosts.
-- Emails come from the faculty directory and profile pages. The internal `email_source` column records how
-  each address was obtained and is used only when refreshing data; no tool returns it and no answer mentions it.
+- Only the URLs in `scrapers/sources.py`, the five department list pages and `faculty.ksu.edu.sa` are fetched, all on allowed KSU hosts. `faculty.ksu.edu.sa/robots.txt` is read before the first request to that host.
+- Emails come from the official directory first, then the list-page `mailto:`, then the exact person's profile page, and only then the `username@ksu.edu.sa` rule. The internal `email_source` (`scraped` / `derived`) and `email_origin` (`directory` / `list` / `profile` / `username_rule`) columns record how; no tool returns them and no answer mentions them. An address is never built from a name, and a personal address is never replaced by a department mailbox.
+- The official directory is cached in the internal `directory_people` table (main college and the Al-Muzahimiyah branch separately) and is never shown to users.
 - Office hours are the doctor's published rows. The agent never estimates availability and never computes free
   time.
 - The academic calendar is stored one row per date; `بداية` and `نهاية` are separate rows and no range is

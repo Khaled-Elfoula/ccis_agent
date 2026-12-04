@@ -49,13 +49,40 @@ CREATE TABLE IF NOT EXISTS faculty (
   room TEXT,
   email TEXT,
   email_source TEXT,         -- 'scraped' | 'derived' | 'derived_unverified'
+  email_origin TEXT,         -- 'directory' | 'list' | 'profile' | 'username_rule'
+  role TEXT,                 -- 'faculty' | 'admin'
   phone TEXT,
   profile_url TEXT,
   list_url TEXT,
+  name_nospace TEXT,         -- name_norm with every space removed
+  name_latin TEXT,           -- deterministic Latin transliteration of the name
+  name_latin_nospace TEXT,
+  building_inferred INTEGER, -- 1 when the building was inferred, never shown to users
+  building_reason TEXT,
   scraped_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS faculty_username_idx ON faculty(username);
+
+CREATE TABLE IF NOT EXISTS directory_people (
+  id INTEGER PRIMARY KEY,
+  identity TEXT NOT NULL,     -- username, else node:<id>, else the normalized name
+  username TEXT,
+  node_id TEXT,
+  name_ar TEXT,
+  name_en TEXT,
+  name_norm TEXT,
+  rank TEXT,
+  job_title TEXT,
+  email TEXT,
+  gender TEXT,                -- 'male' | 'female' | null, from the stock image only
+  college TEXT NOT NULL,      -- 'main' | 'branch'
+  profile_url TEXT,
+  scraped_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS directory_identity_idx ON directory_people(identity, college);
+CREATE INDEX IF NOT EXISTS directory_username_idx ON directory_people(username);
 
 CREATE TABLE IF NOT EXISTS office_hours (
   id INTEGER PRIMARY KEY,

@@ -7,3 +7,5 @@ __pycache__/
 db/ccis.sqlite
 db/cache/
 _tmp/
+db/backup_before_M8.sqlite
+data/*.csv 

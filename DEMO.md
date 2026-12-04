@@ -14,8 +14,12 @@ Dr. Sami Alwakeel (`swakeel`, CE, room 2206, swakeel@ksu.edu.sa) has **no** publ
 demo can show what the agent says in that case.
 
 Name matching is layered: "Dr. Saad Al-Ahmadi" is an exact match and resolves to the same person as the full
-name. A spelling that is only close (`confirmed: false`) or a name several people share (`ambiguous: true`)
-comes back as a list of names, and the agent lists them and asks which one is meant instead of guessing.
+name. A fused or split form ("عبدالملك" against "عبد الملك") is found by the contains layer on the no-space
+name and is confirmed when it is a whole name run of one person. A spelling that is only close
+(`confirmed: false`) or a name several people share (`ambiguous: true`) comes back as a list of names, and the
+agent lists them and asks which one is meant instead of guessing.
+(`confirmed: false`) or a name several people share (`ambiguous: true`) comes back as a list of names, and the
+agent lists them and asks which one is meant instead of guessing.
 
 ## The messages and what to expect
 
@@ -80,6 +84,9 @@ py -m scrapers.run --deadlines             # only the academic-movements table
 py -m scrapers.run --catalog               # only the SE course catalog
 py -m scrapers.run --programs              # only the three degree-program pages
 py -m scrapers.run --faculty --resume      # faculty lists and profiles (skips downloaded profiles)
+py scripts/refresh_faculty.py              # five lists + official directory, cached as HTML
+py scripts/m8_sync.py                      # Phase A insert-only, then Phase B verify and log changes
+py scripts/data_check.py                   # page counts, emails, shared addresses, offices, search columns
 py scripts/behavior_check.py               # 7 offline checks, then 20 live messages and their replies
 py scripts/check_models.py                 # per model: reachable, key accepted, text, tool calls, shape
 py scripts/prepare_deploy.py               # checkpoint the DB, show its size, print the git commands
@@ -94,8 +101,10 @@ because the API answers a display name with a 400. The gateway (DeepSeek) sits l
 
 `--all` refreshes the college pages (including the three degree-program pages), the five faculty lists, the
 calendar, the academic-movements table and the course catalog, then prints the row count of each table. It
-does **not** fetch profiles; use `--faculty` for those. Faculty profile scraping is paused: the host was
-throttling profile requests, so the stored 314 rows stay as they are.
+does **not** fetch profiles; use `--faculty` for those. M8 added the official directory and the two-phase
+faculty sync: `scripts/refresh_faculty.py` caches the five lists and the directory, `scripts/m8_sync.py`
+inserts missing people and verifies the existing rows, and `scripts/data_check.py` audits the result. The
+faculty table now holds 351 people (CE 45, CS 109, IT 78, SE 49, IS 70).
 
 The database is refreshed by hand and then committed. The bot never scrapes on a schedule and never while a
 user waits.

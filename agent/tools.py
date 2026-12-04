@@ -12,7 +12,7 @@ import db as database
 from agent.arabic import fts_query, normalize_arabic, search_form
 from agent import clock, terms
 from agent.llm.specs import CALENDAR_LIMIT, DEFAULT_LIMIT, MAX_LIMIT
-from agent.names import load_overrides, resolve
+from agent.names import load_overrides, normalize_name, resolve
 
 MAX_PASSAGE_CHARS = 1500
 
@@ -136,6 +136,12 @@ def _resolve_person(person_or_role: str, db_path=None):
         return None, {"error": "faculty directory is empty"}
     resolution = resolve(person_or_role, records, load_overrides())
     if not resolution.total:
+        letters = re.sub(r"[^\w]", "", normalize_name(person_or_role))
+        if len(letters) < 3:
+            return None, {
+                "error": "name too short",
+                "message": "Please give a longer name (at least three letters).",
+            }
         return None, {"error": "no match found"}
     return resolution, None
 

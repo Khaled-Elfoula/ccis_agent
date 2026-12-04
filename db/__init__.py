@@ -32,8 +32,24 @@ def migrate(conn: sqlite3.Connection) -> None:
     a database that is already up to date.
     """
     faculty_columns = columns(conn, "faculty")
-    if "email_source" not in faculty_columns:
-        conn.execute("ALTER TABLE faculty ADD COLUMN email_source TEXT")
+    additions = {
+        "email_source": "TEXT",
+        "email_origin": "TEXT",
+        "role": "TEXT",
+        "name_nospace": "TEXT",
+        "name_latin": "TEXT",
+        "name_latin_nospace": "TEXT",
+        "building_inferred": "INTEGER",
+        "building_reason": "TEXT",
+    }
+    for column, kind in additions.items():
+        if column not in faculty_columns:
+            conn.execute(f"ALTER TABLE faculty ADD COLUMN {column} {kind}")
+    # The contains layer searches these two columns; the index is created here because
+    # an existing table only gains the column above.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS faculty_nospace_idx ON faculty(name_nospace)"
+    )
     # An email that predates the column was read off a faculty profile page.
     # A derived email always carries its own source, so this cannot mislabel one.
     conn.execute(
