@@ -16,6 +16,7 @@ def test_models_uses_the_default_when_the_setting_is_unset(monkeypatch):
 
 
 def test_the_chain_prefers_the_new_setting(monkeypatch):
+    monkeypatch.delenv("MODELS", raising=False)
     monkeypatch.setenv("MODEL_FALLBACKS", "gemini-a, gemini-b")
     monkeypatch.setenv("MODEL_FALLBACK", "old-model")
     assert config._model_chain() == ["gemini-a", "gemini-b"]
@@ -34,9 +35,9 @@ def test_the_chain_defaults_to_the_four_models_in_order(monkeypatch):
     monkeypatch.delenv("MODEL_FALLBACK", raising=False)
     assert config._model_chain() == [
         "gemini-3.1-flash-lite",
-        "gemini-3.5-flash-lite",
-        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
         "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
     ]
 
 

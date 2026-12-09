@@ -94,8 +94,8 @@ py -m pytest -q                            # the whole test suite
 py main.py                                 # start the Telegram bot
 ```
 
-The Gemini chain is `gemini-3.1-flash-lite` (main), `gemini-3.5-flash-lite`, `gemini-3.8-flash`,
-`gemini-3.6-flash`. Only lowercase API IDs are accepted; anything else is dropped at startup with a warning,
+The Gemini chain is `gemini-3.1-flash-lite` (main), `gemini-4-hydrogen`, `gemini-3.6-flash`,
+`gemini-3.5-flash-lite`. Only lowercase API IDs are accepted; anything else is dropped at startup with a warning,
 because the API answers a display name with a 400. The gateway (DeepSeek) sits last until
 `scripts/check_models.py` shows it can call tools; then set `PRIMARY_PROVIDER_LAST=0` to put it first.
 

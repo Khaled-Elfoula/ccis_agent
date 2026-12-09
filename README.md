@@ -39,7 +39,7 @@ cp .env.example .env      # then fill in the token, the Gemini key and the model
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | Bot token from BotFather |
 | `GEMINI_API_KEY` | Google AI Studio key, for the Gemini fallbacks |
-| `MODELS` | Gemini models tried in order; defaults to `gemini-3.1-flash-lite` (the main model), `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-3.6-flash`. Only lowercase API IDs are accepted: a display name is dropped at startup with a warning |
+| `MODELS` | Gemini models tried in order; defaults to `gemini-3.1-flash-lite` (the main model), `gemini-4-hydrogen`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`. Only lowercase API IDs are accepted: a display name is dropped at startup with a warning |
 | `PRIMARY_PROVIDER_API_KEY` | Key for the primary gateway; without it the chain is the Gemini models alone |
 | `PRIMARY_PROVIDER_BASE_URL` | Gateway base URL, default `https://ai-gateway.seai-x.com/inference/v1` |
 | `PRIMARY_PROVIDER_MODEL` | Gateway model, default `DeepSeek-V4.1-Flash` (the gateway's own ID, not filtered) |

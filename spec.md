@@ -376,7 +376,7 @@ STALE_AFTER_DAYS=30
 DB_PATH=                      # optional; defaults to db/ccis.sqlite
 ```
 
-`MODEL` and `MODEL_FALLBACKS` are still read for the startup check and older `.env` files: `MODEL` is the first of `MODELS`, which with the defaults is `gemini-3.1-flash-lite`, the main Gemini model. The default `MODELS` is `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-3.6-flash`.
+`MODEL` and `MODEL_FALLBACKS` are still read for the startup check and older `.env` files: `MODEL` is the first of `MODELS`, which with the defaults is `gemini-3.1-flash-lite`, the main Gemini model. The default `MODELS` is `gemini-3.1-flash-lite`, `gemini-4-hydrogen`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`.
 
 Only lowercase API IDs are accepted: `config.is_model_id` keeps letters, digits, dots and hyphens, and `config.valid_models` drops anything else with a warning at startup, because the API answers a display name with a 400 `unexpected model name format`. `build_providers()` applies the same filter, so a display name is never built into a provider. `PRIMARY_PROVIDER_MODEL` is the gateway's own ID and is not filtered.
 

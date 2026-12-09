@@ -335,7 +335,7 @@ TASK F: finish
 M7.1, small fixes and the missing report items. Same hard rules as M7 (do not touch main.py or the DB path, no scraping, secrets only from env, no commit or push).
 
 1. Model list. The default MODELS in config.py and .env.example contains an entry that is not a real API model ID ("Gemini 4 Hydrogen", rejected with 400). Replace the defaults with only real API IDs, in this order:
-   gemini-3.1-flash-lite (the MAIN Gemini model), then gemini-3.5-flash-lite, then gemini-3.8-flash, then gemini-3.6-flash.
+   gemini-3.1-flash-lite (the MAIN Gemini model), then gemini-4-hydrogen, then gemini-3.6-flash, then gemini-3.5-flash-lite.
    - config.MODEL must be gemini-3.1-flash-lite (main.py requires config.MODEL to be truthy at startup).
    - The full chain stays: the PRIMARY provider first (DeepSeek, only if its key is set and scripts/check_models.py confirms it supports tool calls; otherwise put it last), then the Gemini list above in that order.
    - Display names must never be accepted as IDs: at startup, an entry that is not a lowercase API ID (letters, digits, dots and hyphens, no spaces) is dropped with a clear warning in the log. A 400 "unexpected model name format" on one entry must still move on to the next model.

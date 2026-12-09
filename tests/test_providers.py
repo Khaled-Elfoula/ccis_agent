@@ -357,9 +357,9 @@ def test_the_default_chain_is_the_four_gemini_ids_in_order(monkeypatch):
     keys = [provider.key for provider in llm.build_providers()]
     assert keys == [
         "gemini:gemini-3.1-flash-lite",
-        "gemini:gemini-3.5-flash-lite",
-        "gemini:gemini-3.8-flash",
+        "gemini:gemini-4-hydrogen",
         "gemini:gemini-3.6-flash",
+        "gemini:gemini-3.5-flash-lite",
     ]
 
 

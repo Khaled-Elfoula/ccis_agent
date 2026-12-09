@@ -54,9 +54,9 @@ PRIMARY_PROVIDER_LAST = os.getenv("PRIMARY_PROVIDER_LAST", "1").strip().lower() 
 MAIN_MODEL = "gemini-3.1-flash-lite"
 DEFAULT_MODEL_FALLBACKS = (
     MAIN_MODEL,
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
     "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
 )
 
 # A model ID is lowercase letters, digits, dots and hyphens: "gemini-3.1-flash-lite".
