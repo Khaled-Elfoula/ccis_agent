@@ -357,4 +357,71 @@ M7.1, small fixes and the missing report items. Same hard rules as M7 (do not to
 3. Print the 10 family names shared by the most people, with counts.
 4. Run the whole suite. Report in 5 lines.
 
-5. -----------------------------------------------------------------------------------------------------------------------------------------------------------------
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+M8: complete and verify the faculty data, then fix name search. Same hard rules as before: do not touch main.py or the DB path; no commit or push; never log keys, tokens or message text; no person's name hard-coded in code; never invent emails, rooms or names.
+
+FETCH RULES
+- Allowed hosts: the five department list pages (ccis.ksu.edu.sa, cs.ksu.edu.sa) and faculty.ksu.edu.sa (the official faculty directory and, only if needed, individual profile pages). NO Google or any search engine; no other sites.
+- Before fetching faculty.ksu.edu.sa read its robots.txt. If the directory path is disallowed, STOP that part, say so, and continue with the remaining steps.
+- Same polite client as before (our User-Agent, 1 request per second per host, retries with backoff, cached raw HTML). Budget: the five list pages, the directory listing pages (about 8), at most 60 directory name searches, and at most 40 individual profile pages for people the directory cannot resolve. If a host throttles, stop and report. No workarounds.
+- Save every fetched page as a raw HTML fixture; parse raw HTML, not a markdown conversion.
+ORDER OF WORK (follow it exactly)
+0. Backup first: copy the database to db/backup_before_M8.sqlite (add it to .gitignore; never push it).
+1. Fetch and cache what is needed once (the five department pages and the directory pages, Steps 1 and 2 below). Fetching is read-only.
+2. PHASE A, add the people we do not have yet (INSERT ONLY). Compare each department page with the database and insert every missing person (faculty and administrative rows), with or without a profile link. In this phase do NOT change, merge, delete or overwrite any existing row. For each new person run the email chain (Step 3) and the office and building rules (Step 4). Then print, per department (CE, CS, IT, SE, IS): page count, database count before, people added, database count after (must now equal the page count), and the list of added people with their email origin. Run the whole suite.
+3. PHASE B, then check the people we already had (the rows in the backup). For each of them run the same email chain (Step 3) and the office and building rules (Step 4), applying the priority rules. Log every change to data/m8_changes.csv (person, field, old value, new value, reason). Never delete a person; if someone in the database is no longer on the page, only report them. Report per department: rows checked, emails changed, rooms changed, buildings changed, conflicts.
+4. Step 5 (name search) and the FINISH checks, run on the complete data.
+The final report must show the Phase A numbers and the Phase B numbers separately.
+STEP 1: everyone on the department pages
+Goal: every person listed on the five department pages is in the database, with or without a profile link, including administrative rows (department head, secretaries): store them with role = admin; they are searchable.
+1. Write one generic extractor for person blocks (a table row, a card or a list item): display name, rank or role (from the section heading or the card), profile link (if any), mailto (if any), office text, phone and extension, and any email-like text in attributes (alt, title, data-*, href, inline script) near the email icon. For each department page report where the email is found (mailto link, attribute, text, or only an icon image with no address in the HTML). Note: on the SE/CS/IT/IS pages the same icon file (email_6.png) appears for every person, so it may be only an icon; check the HTML around it and tell me what you find.
+2. 2. This applies to ALL five departments equally. Nothing in this milestone is CE-specific; the CE numbers below are only a known example. Pages:
+   CE: https://ccis.ksu.edu.sa/ar/ce/faculty-and-staff
+   CS: https://cs.ksu.edu.sa/ar/cs/faculty-and-staff
+   IT: https://ccis.ksu.edu.sa/ar/it/it-faculty-and-staff
+   SE: https://ccis.ksu.edu.sa/ar/se/se-faculty-and-staff
+   IS: https://ccis.ksu.edu.sa/ar/is/is-faculty-and-staff
+For EACH page count the people independently from the raw HTML (every row, card or list item with a name, linked or not) and by any count the page prints itself, then print one table with a row per department: page count, database count, difference, and the names missing. They must be equal when you finish, for every department, not only CE. Known examples to check: the CE page prints 17+2+13+7+3 = 42 members plus 5 administrative rows, but the database has only 29 CE people (cards without a profile link were dropped); the SE page has about 47 people against 46 stored (a teaching assistant without a link looks missing). I have not checked CS, IT and IS, so do not assume their layout: report the layout you find on each (table, cards or headings, and how rank sections are marked) and every row you cannot parse.
+3. Identity: username from the profile link when there is one; otherwise the mailto local part (lowercase); otherwise a key like nolink:<dept>:<normalized name> (never used to build an email). Merge duplicates (one person in two sections) into one row, keep the personal email and all roles. Parse each card as ONE unit: a card without an office line gets no office (known case: "عبد الملك رحال" has the email Amr@ksu.edu.sa and no office on the page; room 2214 belongs to "عبد السميع بن محمد الدهلوي").
+
+STEP 2: the official faculty directory (replaces Google search)
+https://faculty.ksu.edu.sa/ar/faculty is KSU's own directory (6,582 people). It has filters (college, academic degree, a title/name field, items per page: 5, 10, 15, 25, 50) and shows each person's email as TEXT (a mailto, sometimes only the part before @), rank, specialty, profile link (a username like /ar/aalzaydani or /ar/node/447821) and a default male/female image for people without a photo.
+1. Read the exposed filter form in the raw HTML to learn the real parameter names (college, degree, title, items per page, page). Filter college = كلية علوم الحاسب والمعلومات (the main college; the branch "كلية علوم الحاسب والمعلومات فرع المزاحمية" is a different college: count it separately and do not mix it in). Use 50 per page and walk all pages. Check that the number of rows collected equals the total the page prints.
+2. For each row store: display name (Arabic and/or English as shown), rank, email (lowercase; if only a local part is shown, append @ksu.edu.sa), profile username or node id, default-image gender signal (default_image_male / default_image_female, if any). Cache it in a table directory_people (not shown to users).
+
+STEP 3: match and fill emails (a general chain, no special cases)
+For each person from Step 1, resolve the email in this order and stop at the first hit:
+1. Directory match: first by identical username; otherwise by name with the same normalization as our name search (titles removed, Arabic letter variants, Al/ال, joined or split words); accept only a unique, confident match (all name tokens agree, or fuzzy score of 85 or more with first and last name agreeing and a clear gap to the runner-up); ambiguous means unmatched. Use the directory email.
+2. A mailto text on the department list page.
+3. The email on the person's profile page (cached, else at most 40 live requests in total).
+4. For people still unresolved, use the directory's own title/name filter with the Arabic name, then the English name (at most 60 searches in total), restricted to the college filter; same matching rule.
+5. If the person has a username: derive username@ksu.edu.sa (lowercase) and mark it derived. If there is no username: leave the email empty. Never build an email from a name.
+Priority when two sources disagree: directory, then list-page mailto, then profile page, then derived. Write every disagreement to data/email_conflicts.csv. Keep email_source in (scraped, derived) as today and add a column email_origin (directory | list | profile | username_rule) for audits; neither is ever shown to users or used to word an answer. Never replace a personal email with a department or role mailbox.
+Report: how many emails per origin, how many conflicts, how many people have no email, how many derived emails could not be validated, and the share of explicit emails equal to username@ksu.edu.sa. Directory people from the main college who are not on any department page are NOT added: list them in data/directory_only.csv. For anyone still unresolved write data/faculty_unresolved.csv with the name and the directory search URL, so I can check by hand.
+
+STEP 4: offices and buildings
+Parse offices with the robust parser (building 06, 6 or 31; room with letters allowed; either order; typo "كتب"; single token; "مكتب أ 085"; CE "مكتب 2206 · تحويلة 77101"). Room: list parse first, then a cached profile of that exact person; never from a neighbour. Building when missing (women 06, men 31): the person's building from any source; feminine wording in the row (معيدة, محاضرة, أستاذة, مساعدة رئيس القسم, سكرتيرة, للطالبات, بنت); the directory's default_image_female or default_image_male; first names seen only with one building among known rows; room shapes learned from known rows (only with at least 10 rows agreeing at 95%). Otherwise leave empty. Store building_inferred and the reason; write data/offices_review.csv; report any contradiction. Never say in an answer that something was inferred.
+
+STEP 5: name search with a "contains" layer (find_contact, get_office_hours, draft_email, handoff)
+1. Store name_norm, name_nospace, a Latin transliteration and its no-space form for every person, including administrative rows.
+2. Strip punctuation attached to tokens (؟ ، ؛ ! ? . , : ; quotes, parentheses, tatweel) before matching.
+3. Layers: L1 exact tokens, L2 token prefix, as now. L3, only when L1 and L2 return nothing: SQL LIKE on name_nospace and on the Latin no-space form (minimum 3 letters, wildcards escaped) plus a regex for letter variants; return ALL matches up to the display cap with the exact total; always marked "not confirmed" (the agent asks "did you mean ...?" for one, lists every name for several), except when the no-space query equals the no-space form of a whole token or a whole run of tokens of exactly one person (for example عبدالملك against the stored name عبد الملك). L4 fuzzy and Latin, as now.
+4. Keep the earlier guarantees: a single-token query returns every person who has that token (exact set and true count); a one-letter mutation never returns a different person with confidence.
+5. Generated tests from the database only: for 200 random people join adjacent tokens, split obvious "عبد" and "أبو" forms, attach ؟ or ? to the last token, add a leading title; each variant must return the person (a single result only when certain). A 2-letter query asks for a longer name; more than 20 matches returns the exact count and asks for the first name or department. Re-run scripts/name_check.py and show before and after numbers.
+
+FINISH
+1. scripts/data_check.py and a pytest on the fixtures and the database: per-department page count equals database count; every explicit email on a list page or in the directory equals the stored email; no two people share a personal email; no room is taken from a neighbour card; the known case "عبد الملك رحال".
+2. Update README.md (how to refresh the directory and the five pages), spec.md, DEMO.md; run python scripts/prepare_deploy.py and the whole suite. Do not commit or push.
+3. Final report in 12 lines or less: the per-department table before and after, people added, emails per origin, conflicts, people without an email, directory-only people, offices and buildings coverage, name_check numbers, and anything skipped and why. 4. Every table, count and check in the report must be per department for all five (CE, CS, IT, SE, IS): the department counts, people added, emails per origin, people without an email, rooms and buildings coverage, and the name search checks. A report that only covers one department is a failed run.
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+Two checks, no scraping, no code changes unless you find a bug, no commit or push.
+1. Reconcile the CE count: the page prints 17+2+13+7+3 = 42 members plus 5 administrative rows (47), the database has 45. List the people merged as duplicates (name, which sections), and do the same reconciliation for every department (page count by independent method, printed counts if any, merged duplicates, final count).
+2. Do the SE, CS, IT and IS pages have administrative rows (head of department, secretaries, coordinators) or role labels that the extractor did not store as role = admin? Show what you looked at in the raw HTML for each page, and fix the extractor if you find any.
+Report in 6 lines.
+
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
