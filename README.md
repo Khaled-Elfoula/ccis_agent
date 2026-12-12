@@ -32,22 +32,36 @@ Python 3.11+.
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env      # then fill in the token, the Gemini key and the model list
+cp .env.example .env      # then fill in the token and the Gemini key
 ```
 
 | Setting | Meaning |
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | Bot token from BotFather |
-| `GEMINI_API_KEY` | Google AI Studio key, for the Gemini fallbacks |
-| `MODELS` | Gemini models tried in order; defaults to `gemini-3.1-flash-lite` (the main model), `gemini-4-hydrogen`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`. Only lowercase API IDs are accepted: a display name is dropped at startup with a warning |
-| `PRIMARY_PROVIDER_API_KEY` | Key for the primary gateway; without it the chain is the Gemini models alone |
+| `GEMINI_API_KEY` | Google AI Studio key, for the Gemini models |
+| `CHAIN` | The models tried in order, as `provider:model` entries, comma-separated: `gemini:gemini-3.1-flash-lite,gemini:gemini-4-hydrogen,gemini:gemini-3.6-flash,gemini:gemini-3.5-flash-lite,openai:DeepSeek-V4.1-Flash`. Empty uses that default order. An entry whose provider has no key is dropped with a warning, and so is a Gemini display name (only lowercase API IDs are accepted) |
+| `PRIMARY_PROVIDER_API_KEY` | Optional key for the OpenAI-compatible gateway; without it the chain is the Gemini models alone |
 | `PRIMARY_PROVIDER_BASE_URL` | Gateway base URL, default `https://ai-gateway.seai-x.com/inference/v1` |
 | `PRIMARY_PROVIDER_MODEL` | Gateway model, default `DeepSeek-V4.1-Flash` (the gateway's own ID, not filtered) |
-| `PRIMARY_PROVIDER_LAST` | Default `1`: the gateway goes after the Gemini models until `scripts/check_models.py` reports that it can call tools. Set `0` after that to put it first |
 | `MAX_TOOL_CALLS` | Tool calls per user message, default 4 |
 | `HISTORY_MESSAGES` | Messages kept per chat in memory, default 10 |
 | `STALE_AFTER_DAYS` | After this many days a result is flagged as possibly changed, default 30 |
 | `DB_PATH` | Optional; defaults to `db/ccis.sqlite` |
+
+### The model chain
+
+The models are tried in `CHAIN` order, and a turn is served by the first one that answers. Each call
+gets 15 seconds, with a 1-second pause between models and 75 seconds for the whole message. Every model
+that fails with 400, 429, 503 or 504 is put on a 60-second cooldown (ten minutes for a 400 about a
+missing `thought_signature`), so later messages skip it first; if every model is cooling they are tried
+in chain order anyway. A 404 removes the model for the rest of the process. With less than 25 seconds of
+the budget left, the next attempt goes to the first model of another provider, so the gateway still gets
+a real try. The final chain is logged once at startup, provider and model IDs only.
+
+Within one attempt the model's own reply content is sent back unchanged, so a Gemini 3-family model gets
+its thought signatures back exactly as it returned them. Only the plain text of earlier turns is kept in
+the conversation history, so nothing provider-specific ever reaches another model.
+
 
 ## Refresh the data
 
@@ -113,12 +127,13 @@ a personal email, the known CE office case is correct, and every row has the sea
 Two scripts check what the suite cannot. `behavior_check.py` runs the offline checks first, then sends
 twenty live messages (insults, out-of-scope questions, injection, safety, ranking, personal data, mixed
 language) and prints each reply with the model that answered. `check_models.py` needs the keys and a
-network, and reports for every model in the chain whether it was reachable, whether the key was accepted,
-whether it answered text and whether it called a tool, with the shape of each reply.
+network, and puts every model in the chain through a short two-step tool conversation (a dummy tool
+called twice) and prints pass or fail with the error text. For the gateway it also prints whether it
+is reachable, whether the key was accepted and whether it supports tool calls.
 
 ```bash
 python scripts/behavior_check.py   # 7 offline checks, then 20 live messages and their replies
-python scripts/check_models.py     # per model: reachable, key accepted, text, tool calls, shape
+python scripts/check_models.py     # per model: pass or fail the two-step tool conversation
 ```
 
 ## Layout

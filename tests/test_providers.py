@@ -1,22 +1,34 @@
 """Tests for the provider layer: the neutral types, the two providers and the chain."""
 
+import json
 import logging
 from types import SimpleNamespace
 
 import httpx
 import pytest
+from google.genai import types
 
 import agent.llm as llm
+import agent.loop as loop_module
 import config
 from agent.llm.gemini import GeminiProvider, to_contents, to_gemini_tools
 from agent.llm.openai import OpenAICompatibleProvider, strip_reasoning, to_wire_messages
-from agent.llm.types import ModelReply, ProviderError, ToolCall, ToolSpec
+from agent.llm.types import (
+    ModelReply,
+    ProviderError,
+    ToolCall,
+    ToolSpec,
+    tool_call_turn,
+    tool_result_turn,
+    user_message,
+)
 
 SPEC = ToolSpec(
     name="search_kb",
     description="Search the stored pages.",
     parameters={"type": "object", "properties": {"query": {"type": "string"}}},
 )
+SIGNATURE = b"\x08\x01thought-signature"
 
 
 class FakeResponse:
@@ -66,6 +78,7 @@ def test_the_neutral_tool_call_keeps_its_arguments():
 def test_the_neutral_reply_can_carry_text_or_tools():
     assert ModelReply(text="hi").tool_calls == []
     assert ModelReply().text is None
+    assert ModelReply().raw is None
 
 
 def test_a_provider_error_carries_the_http_status():
@@ -133,11 +146,7 @@ def test_a_gateway_tool_call_is_decoded():
 def test_a_reasoning_block_is_stripped_from_the_answer():
     http = FakeHTTP(
         FakeResponse(
-            data={
-                "choices": [
-                    {"message": {"content": "<think>let me look</think>The answer."}}
-                ]
-            }
+            data={"choices": [{"message": {"content": "<think>let me look</think>The answer."}}]}
         )
     )
     reply = make_provider(http).complete("system", [{"role": "user", "content": "x"}])
@@ -220,6 +229,21 @@ def test_the_neutral_history_becomes_wire_messages():
     assert wire[4] == {"role": "assistant", "content": "done"}
 
 
+def test_the_gateway_never_sees_a_providers_original_content():
+    """The original content of another provider stays out of the wire messages."""
+    messages = [
+        user_message("hello"),
+        {
+            "role": "assistant",
+            "tool_calls": [ToolCall("c1", "search_kb", {"query": "x"})],
+            "raw": object(),
+            "raw_owner": "gemini:gemini-4-hydrogen",
+        },
+    ]
+    wire = to_wire_messages("system", messages)
+    assert "raw" not in wire[2]
+    assert wire[2]["tool_calls"][0]["function"]["name"] == "search_kb"
+
 def test_the_neutral_history_becomes_gemini_contents():
     messages = [
         {"role": "user", "content": "hello"},
@@ -236,6 +260,27 @@ def test_the_neutral_history_becomes_gemini_contents():
     assert contents[2].parts[0].function_response.response == {"result": {"ok": 1}}
 
 
+def test_consecutive_tool_results_become_one_user_turn_in_order():
+    messages = [
+        user_message("hello"),
+        {
+            "role": "assistant",
+            "tool_calls": [
+                ToolCall("c1", "search_kb", {"query": "a"}),
+                ToolCall("c2", "find_course", {"query": "b"}),
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "name": "search_kb", "content": '{"ok": 1}'},
+        {"role": "tool", "tool_call_id": "c2", "name": "find_course", "content": '{"ok": 2}'},
+    ]
+    contents = to_contents(messages)
+    assert [content.role for content in contents] == ["user", "model", "user"]
+    assert [part.function_response.name for part in contents[2].parts] == [
+        "search_kb",
+        "find_course",
+    ]
+
+
 def test_the_neutral_tools_become_gemini_declarations():
     declarations = to_gemini_tools([SPEC])[0].function_declarations
     assert declarations[0].name == "search_kb"
@@ -243,18 +288,47 @@ def test_the_neutral_tools_become_gemini_declarations():
 
 
 class FakeModels:
-    def __init__(self, response) -> None:
-        self.response = response
+    """Replays the scripted responses and records every request."""
+
+    def __init__(self, responses) -> None:
+        self.responses = list(responses) if isinstance(responses, list) else [responses]
         self.calls: list[dict] = []
 
     def generate_content(self, **kwargs):
         self.calls.append(kwargs)
-        return self.response
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
 class FakeGeminiClient:
-    def __init__(self, response) -> None:
-        self.models = FakeModels(response)
+    def __init__(self, responses) -> None:
+        self.models = FakeModels(responses)
+
+
+def gemini_response(parts, text: str = "") -> SimpleNamespace:
+    """A response shaped like the SDK's: its content keeps the parts untouched."""
+    content = types.Content(role="model", parts=parts)
+    return SimpleNamespace(
+        text=text,
+        function_calls=[
+            SimpleNamespace(
+                name=part.function_call.name, args=dict(part.function_call.args or {})
+            )
+            for part in parts
+            if part.function_call is not None
+        ],
+        candidates=[SimpleNamespace(content=content)],
+    )
+
+
+def gemini_call(name: str = "search_kb", arguments: dict | None = None) -> types.Part:
+    """One function-call part carrying the thought signature Gemini 3 requires back."""
+    return types.Part(
+        function_call=types.FunctionCall(name=name, args=arguments or {"query": "x"}),
+        thought_signature=SIGNATURE,
+    )
 
 
 def test_the_gemini_provider_decodes_text_and_calls():
@@ -281,51 +355,177 @@ def test_the_gemini_provider_reports_an_empty_response():
 
 
 def test_a_gemini_failure_becomes_a_provider_error():
-    class Failing:
-        models = SimpleNamespace()
-
-    provider = GeminiProvider(model="m", client=SimpleNamespace(models=SimpleNamespace(
-        generate_content=lambda **kwargs: (_ for _ in ()).throw(RuntimeError("boom"))
-    )))
+    provider = GeminiProvider(
+        model="m",
+        client=SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=lambda **kwargs: (_ for _ in ()).throw(RuntimeError("boom"))
+            )
+        ),
+    )
     with pytest.raises(ProviderError) as caught:
         provider.complete("system", [{"role": "user", "content": "x"}])
     assert caught.value.status is None
 
 
-def test_the_chain_is_gemini_models_then_the_primary(monkeypatch):
+def test_a_gemini_tool_call_keeps_the_original_content():
+    """The reply carries the SDK content object itself, signature included."""
+    part = gemini_call()
+    response = gemini_response([part])
+    client = FakeGeminiClient([response, gemini_response([], text="تم")])
+    provider = GeminiProvider(model="gemini-4-hydrogen", client=client)
+
+    reply = provider.complete("system", [user_message("سؤال")], [SPEC])
+
+    assert reply.raw is response.candidates[0].content
+    assert reply.raw.parts[0] is part
+    assert reply.raw.parts[0].thought_signature == SIGNATURE
+    assert reply.raw_owner == "gemini:gemini-4-hydrogen"
+
+
+def test_the_signature_is_sent_back_unchanged_on_the_next_call():
+    part = gemini_call()
+    first_response = gemini_response([part])
+    original = first_response.candidates[0].content
+    client = FakeGeminiClient([first_response, gemini_response([], text="تم")])
+    provider = GeminiProvider(model="gemini-4-hydrogen", client=client)
+
+    messages = [user_message("سؤال")]
+    reply = provider.complete("system", messages, [SPEC])
+    messages.append(tool_call_turn(reply))
+    messages.append(tool_result_turn(reply.tool_calls[0], {"ok": True}))
+    provider.complete("system", messages, [SPEC])
+
+    contents = client.models.calls[1]["contents"]
+    assert contents[1] is original
+    assert contents[1].parts[0] is part
+    assert contents[1].parts[0].thought_signature == SIGNATURE
+    assert contents[1].role == "model"
+    assert contents[2].role == "user"
+    assert contents[2].parts[0].function_response.name == "search_kb"
+
+
+def test_two_function_calls_are_echoed_in_one_model_turn():
+    parts = [
+        gemini_call("search_kb", {"query": "a"}),
+        gemini_call("find_course", {"query": "hab312"}),
+    ]
+    first_response = gemini_response(parts)
+    original = first_response.candidates[0].content
+    client = FakeGeminiClient([first_response, gemini_response([], text="تم")])
+    provider = GeminiProvider(model="gemini-4-hydrogen", client=client)
+
+    messages = [user_message("سؤال")]
+    reply = provider.complete("system", messages, [SPEC])
+    assert [call.name for call in reply.tool_calls] == ["search_kb", "find_course"]
+    messages.append(tool_call_turn(reply))
+    for call in reply.tool_calls:
+        messages.append(tool_result_turn(call, {"ok": call.name}))
+
+    provider.complete("system", messages, [SPEC])
+
+    contents = client.models.calls[1]["contents"]
+    assert contents[1] is original
+    assert [part.thought_signature for part in contents[1].parts] == [SIGNATURE, SIGNATURE]
+    assert len(contents) == 3
+    assert [part.function_response.name for part in contents[2].parts] == [
+        "search_kb",
+        "find_course",
+    ]
+    assert [part.function_response.response for part in contents[2].parts] == [
+        {"result": {"ok": "search_kb"}},
+        {"result": {"ok": "find_course"}},
+    ]
+
+def test_another_gemini_model_rebuilds_the_turn_without_the_signature():
+    """Cross-provider history is model-neutral: a different model never sees the parts."""
+    part = gemini_call()
+    original = types.Content(role="model", parts=[part])
+    first = GeminiProvider(
+        model="gemini-4-hydrogen",
+        client=FakeGeminiClient([gemini_response([part])]),
+    )
+    reply = first.complete("system", [user_message("سؤال")], [SPEC])
+
+    second_client = FakeGeminiClient([gemini_response([], text="تم")])
+    second = GeminiProvider(model="gemini-3.1-flash-lite", client=second_client)
+    second.complete("system", [user_message("سؤال"), tool_call_turn(reply)], [SPEC])
+
+    contents = second_client.models.calls[0]["contents"]
+    assert contents[1] is not original
+    assert contents[1].parts[0].function_call.name == "search_kb"
+    assert contents[1].parts[0].thought_signature is None
+
+
+def test_the_gemini_turn_without_an_owner_is_rebuilt_neutral():
+    """A raw content with no owner, or a stale owner, is never replayed."""
+    original = types.Content(role="model", parts=[gemini_call()])
+    for message in (
+        {"role": "assistant", "tool_calls": [ToolCall("c1", "search_kb", {"query": "x"})],
+         "raw": original},
+        {"role": "assistant", "tool_calls": [ToolCall("c1", "search_kb", {"query": "x"})],
+         "raw": original, "raw_owner": "gemini:gemini-3.1-flash-lite"},
+    ):
+        contents = to_contents([message], "gemini:gemini-4-hydrogen")
+        assert contents[0] is not original
+        assert contents[0].parts[0].thought_signature is None
+
+
+def test_the_default_chain_is_the_gemini_models_then_the_gateway(monkeypatch):
+    monkeypatch.setattr(llm.config, "CHAIN", list(config.DEFAULT_CHAIN))
+    monkeypatch.setattr(llm.config, "GEMINI_API_KEY", "key")
     monkeypatch.setattr(llm.config, "PRIMARY_PROVIDER_API_KEY", "key")
-    monkeypatch.setattr(llm.config, "PRIMARY_PROVIDER_LAST", False)
-    monkeypatch.setattr(llm.config, "MODELS", ["first-model", "second-model"])
     monkeypatch.setattr(llm, "GeminiProvider", _fake_gemini)
     monkeypatch.setattr(llm, "OpenAICompatibleProvider", _fake_primary)
 
     keys = [provider.key for provider in llm.build_providers()]
-    assert keys == ["openai:primary", "gemini:first-model", "gemini:second-model"]
+    assert keys == [
+        "gemini:gemini-3.1-flash-lite",
+        "gemini:gemini-4-hydrogen",
+        "gemini:gemini-3.6-flash",
+        "gemini:gemini-3.5-flash-lite",
+        "openai:DeepSeek-V4.1-Flash",
+    ]
 
 
-def test_the_primary_goes_last_when_it_is_flagged(monkeypatch):
+def test_the_chain_order_comes_from_the_config(monkeypatch):
+    monkeypatch.setattr(
+        llm.config, "CHAIN", [("openai", "DeepSeek-V4.1-Flash"), ("gemini", "a-model")]
+    )
+    monkeypatch.setattr(llm.config, "GEMINI_API_KEY", "key")
     monkeypatch.setattr(llm.config, "PRIMARY_PROVIDER_API_KEY", "key")
-    monkeypatch.setattr(llm.config, "PRIMARY_PROVIDER_LAST", True)
-    monkeypatch.setattr(llm.config, "MODELS", ["first-model"])
     monkeypatch.setattr(llm, "GeminiProvider", _fake_gemini)
     monkeypatch.setattr(llm, "OpenAICompatibleProvider", _fake_primary)
 
     keys = [provider.key for provider in llm.build_providers()]
-    assert keys == ["gemini:first-model", "openai:primary"]
+    assert keys == ["openai:DeepSeek-V4.1-Flash", "gemini:a-model"]
 
 
-def test_no_primary_without_a_key(monkeypatch):
-    monkeypatch.setattr(llm.config, "PRIMARY_PROVIDER_API_KEY", "")
-    monkeypatch.setattr(llm.config, "MODELS", ["first-model"])
+def test_a_chain_entry_without_a_key_is_left_out(monkeypatch, caplog):
+    monkeypatch.setattr(llm.config, "CHAIN", [("gemini", "a-model"), ("openai", "B-model")])
+    monkeypatch.setattr(llm.config, "GEMINI_API_KEY", "key")
+    with caplog.at_level(logging.WARNING):
+        keys = [provider.key for provider in llm.build_providers()]
+    assert keys == ["gemini:a-model"]
+    assert "dropping openai:B-model" in caplog.text
+
+
+def test_the_final_chain_is_logged_at_startup(monkeypatch, caplog):
+    monkeypatch.setattr(llm.config, "CHAIN", [("gemini", "a-model"), ("openai", "B-model")])
+    monkeypatch.setattr(llm.config, "GEMINI_API_KEY", "key")
+    monkeypatch.setattr(llm.config, "PRIMARY_PROVIDER_API_KEY", "key")
     monkeypatch.setattr(llm, "GeminiProvider", _fake_gemini)
+    monkeypatch.setattr(llm, "OpenAICompatibleProvider", _fake_primary)
 
-    keys = [provider.key for provider in llm.build_providers()]
-    assert keys == ["gemini:first-model"]
+    with caplog.at_level(logging.INFO, logger="agent.llm"):
+        llm.build_providers()
+    assert "model chain: gemini:a-model -> openai:B-model" in caplog.text
+    assert "key" not in caplog.text.replace("gemini:", "").replace("openai:", "")
 
 
 def test_a_model_that_cannot_be_configured_is_left_out(monkeypatch):
-    monkeypatch.setattr(llm.config, "PRIMARY_PROVIDER_API_KEY", "")
-    monkeypatch.setattr(llm.config, "MODELS", ["broken-model", "good-model"])
+    monkeypatch.setattr(llm.config, "CHAIN", [("gemini", "broken-model"), ("gemini", "good-model")])
+    monkeypatch.setattr(llm.config, "GEMINI_API_KEY", "key")
 
     def factory(model, api_key=None):
         if model == "broken-model":
@@ -336,60 +536,62 @@ def test_a_model_that_cannot_be_configured_is_left_out(monkeypatch):
     keys = [provider.key for provider in llm.build_providers()]
     assert keys == ["gemini:good-model"]
 
-def test_a_primary_that_cannot_be_configured_is_left_out(monkeypatch):
+
+def test_a_gateway_that_cannot_be_configured_is_left_out(monkeypatch):
+    monkeypatch.setattr(llm.config, "CHAIN", [("openai", "B-model")])
     monkeypatch.setattr(llm.config, "PRIMARY_PROVIDER_API_KEY", "key")
-    monkeypatch.setattr(llm.config, "MODELS", ["first-model"])
 
     def failing(**kwargs):
         raise ValueError("bad base url")
 
     monkeypatch.setattr(llm, "OpenAICompatibleProvider", failing)
-    monkeypatch.setattr(llm, "GeminiProvider", _fake_gemini)
-    keys = [provider.key for provider in llm.build_providers()]
-    assert keys == ["gemini:first-model"]
+    assert llm.build_providers() == []
 
 
-def test_the_default_chain_is_the_four_gemini_ids_in_order(monkeypatch):
-    monkeypatch.setattr(llm.config, "PRIMARY_PROVIDER_API_KEY", "")
-    monkeypatch.setattr(llm.config, "MODELS", list(config.DEFAULT_MODEL_FALLBACKS))
-    monkeypatch.setattr(llm, "GeminiProvider", _fake_gemini)
-
-    keys = [provider.key for provider in llm.build_providers()]
-    assert keys == [
-        "gemini:gemini-3.1-flash-lite",
-        "gemini:gemini-4-hydrogen",
-        "gemini:gemini-3.6-flash",
-        "gemini:gemini-3.5-flash-lite",
-    ]
-
-
-def test_the_primary_goes_last_until_check_models_confirms_tool_calls(monkeypatch):
-    """The gateway is not trusted with tool calls until check_models.py says so."""
-    monkeypatch.setattr(llm.config, "PRIMARY_PROVIDER_API_KEY", "key")
-    monkeypatch.setattr(llm.config, "MODELS", ["gemini-3.1-flash-lite"])
-    monkeypatch.setattr(llm, "GeminiProvider", _fake_gemini)
-    monkeypatch.setattr(llm, "OpenAICompatibleProvider", _fake_primary)
-
-    keys = [provider.key for provider in llm.build_providers()]
-    assert keys == ["gemini:gemini-3.1-flash-lite", "openai:primary"]
-
-
-def test_a_display_name_is_never_built_as_a_model(monkeypatch, caplog):
-    monkeypatch.setattr(llm.config, "PRIMARY_PROVIDER_API_KEY", "")
-    monkeypatch.setattr(
-        llm.config, "MODELS", ["Gemini 4 Hydrogen", "gemini-3.1-flash-lite"]
-    )
+def test_an_unknown_provider_is_left_out(monkeypatch, caplog):
+    monkeypatch.setattr(llm.config, "CHAIN", [("other", "x"), ("gemini", "a-model")])
+    monkeypatch.setattr(llm.config, "GEMINI_API_KEY", "key")
     monkeypatch.setattr(llm, "GeminiProvider", _fake_gemini)
 
     with caplog.at_level(logging.WARNING):
         keys = [provider.key for provider in llm.build_providers()]
-    assert keys == ["gemini:gemini-3.1-flash-lite"]
-    assert "Gemini 4 Hydrogen" in caplog.text
+    assert keys == ["gemini:a-model"]
+    assert "unknown provider" in caplog.text
 
+
+def test_a_four_step_tool_loop_echoes_every_function_call(monkeypatch):
+    """Four tool calls in one attempt: every later request carries the original
+    model content back, and the closing answer needs no tools."""
+    responses = [gemini_response([gemini_call(arguments={"query": f"q{index}"})])
+                 for index in range(4)]
+    responses.append(gemini_response([], text="تم"))
+    client = FakeGeminiClient(responses)
+    provider = GeminiProvider(model="gemini-4-hydrogen", client=client)
+    monkeypatch.setattr(loop_module, "execute_tool", lambda name, arguments: {"ok": True})
+    monkeypatch.setattr(loop_module.terms, "context_line", lambda day: "term")
+    agent = loop_module.Agent(
+        providers=[provider],
+        system_prompt="prompt {today} {term_context}",
+        history_messages=10,
+    )
+
+    assert agent.reply(1, "ما شروط القبول؟") == "تم"
+
+    assert len(client.models.calls) == 5
+    for step in range(4):
+        contents = client.models.calls[step + 1]["contents"]
+        original = responses[step].candidates[0].content
+        assert any(content is original for content in contents)
+        assert any(
+            part.function_response is not None and part.function_response.name == "search_kb"
+            for content in contents
+            for part in content.parts
+        )
+    assert client.models.calls[4]["config"].tools is None
 
 def _fake_gemini(model, api_key=None):
-    return SimpleNamespace(key=f"gemini:{model}")
+    return SimpleNamespace(key=f"gemini:{model}", kind="gemini")
 
 
 def _fake_primary(base_url, api_key, model):
-    return SimpleNamespace(key="openai:primary")
+    return SimpleNamespace(key=f"openai:{model}", kind="openai")

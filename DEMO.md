@@ -88,16 +88,19 @@ py scripts/refresh_faculty.py              # five lists + official directory, ca
 py scripts/m8_sync.py                      # Phase A insert-only, then Phase B verify and log changes
 py scripts/data_check.py                   # page counts, emails, shared addresses, offices, search columns
 py scripts/behavior_check.py               # 7 offline checks, then 20 live messages and their replies
-py scripts/check_models.py                 # per model: reachable, key accepted, text, tool calls, shape
+py scripts/check_models.py                 # per model: pass or fail the two-step tool conversation
 py scripts/prepare_deploy.py               # checkpoint the DB, show its size, print the git commands
 py -m pytest -q                            # the whole test suite
 py main.py                                 # start the Telegram bot
 ```
 
-The Gemini chain is `gemini-3.1-flash-lite` (main), `gemini-4-hydrogen`, `gemini-3.6-flash`,
-`gemini-3.5-flash-lite`. Only lowercase API IDs are accepted; anything else is dropped at startup with a warning,
-because the API answers a display name with a 400. The gateway (DeepSeek) sits last until
-`scripts/check_models.py` shows it can call tools; then set `PRIMARY_PROVIDER_LAST=0` to put it first.
+The chain is `gemini:gemini-3.1-flash-lite`, `gemini:gemini-4-hydrogen`, `gemini:gemini-3.6-flash`,
+`gemini:gemini-3.5-flash-lite`, then the gateway `openai:DeepSeek-V4.1-Flash`. Set `CHAIN` in `.env` to
+change the order; an entry whose provider has no key is dropped with a warning. Only lowercase Gemini API
+IDs are accepted, because the API answers a display name with a 400. A model that fails with 400, 429,
+503 or 504 cools for 60 seconds (ten minutes for a 400 about a missing `thought_signature`), so later
+messages skip it first, and with less than 25 seconds of the 75-second budget left the next attempt goes
+to another provider so the gateway gets a real try.
 
 `--all` refreshes the college pages (including the three degree-program pages), the five faculty lists, the
 calendar, the academic-movements table and the course catalog, then prints the row count of each table. It

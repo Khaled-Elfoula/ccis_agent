@@ -1,6 +1,7 @@
-"""Tests for the agent loop: tool calls, budget, repeat guard and the provider chain."""
+"""Tests for the agent loop: tool calls, budget, cooldowns and the provider chain."""
 
 import json
+import logging
 
 import pytest
 
@@ -27,19 +28,46 @@ def rate_limited() -> ProviderError:
 
 
 class FakeProvider:
-    """Replays scripted replies and records what it was asked."""
+    """Replays scripted replies, records what it was asked, and can burn the clock."""
 
-    def __init__(self, responses, key: str = "fake:test-model") -> None:
+    def __init__(
+        self,
+        responses,
+        key: str = "fake:test-model",
+        kind: str = "fake",
+        clock=None,
+        cost: float = 0.0,
+    ) -> None:
         self.key = key
+        self.kind = kind
         self.responses = list(responses)
         self.requests: list[dict] = []
+        self.clock = clock
+        self.cost = cost
 
     def complete(self, system, messages, tools=None, timeout=None) -> ModelReply:
         self.requests.append({"system": system, "messages": list(messages), "tools": tools})
+        if self.clock is not None:
+            self.clock.now += self.cost
         response = self.responses.pop(0)
         if isinstance(response, Exception):
             raise response
         return response
+
+
+class FakeClock:
+    """A clock the test moves by hand, so the budget rules are deterministic."""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
 
 
 def build(providers, max_tool_calls: int = 4) -> Agent:
@@ -68,6 +96,14 @@ def fixed_term_context(monkeypatch):
 def no_pause(monkeypatch):
     """Skip the pauses between providers and passes."""
     monkeypatch.setattr(loop_module.time, "sleep", lambda _: None)
+
+
+@pytest.fixture()
+def fake_clock(monkeypatch):
+    """Replace the loop's clock and sleep, so no test waits and the budget is exact."""
+    clock = FakeClock()
+    monkeypatch.setattr(loop_module, "time", clock)
+    return clock
 
 
 @pytest.fixture()
@@ -152,16 +188,17 @@ def test_a_missing_model_is_dropped_for_the_process(no_pause):
 
 
 def test_a_400_on_one_model_moves_to_the_next(no_pause):
-    """A model name the API rejects with 400 is skipped, not dropped for the process."""
+    """A 400 cools the model for a minute: the next message skips it."""
     rejected = ProviderError("gemini:bad-name: HTTP 400", status=400)
-    bad = FakeProvider([rejected, rejected], "gemini:bad-name")
-    good = FakeProvider([text_response("تم"), text_response("مرة أخرى")], "gemini:good")
+    bad = FakeProvider([rejected], "gemini:bad-name", kind="gemini")
+    good = FakeProvider([text_response("تم"), text_response("مرة أخرى")], "gemini:good", kind="gemini")
     agent = build([bad, good])
 
     assert agent.reply(1, "hi") == "تم"
     assert agent.last_model[1] == "gemini:good"
     assert agent.reply(2, "hi") == "مرة أخرى"
-    assert len(bad.requests) == 2
+    assert len(bad.requests) == 1
+    assert agent._cooldown["gemini:bad-name"] > 0
 
 def test_reset_clears_the_history(recorded_tools):
     agent, provider = make_agent([text_response("أولاً"), text_response("ثانياً")])
@@ -315,3 +352,156 @@ def test_too_long_a_message_is_shortened_without_a_model_call():
     answer = agent.reply(1, "ا" * 1001)
     assert answer == loop_module.SHORTEN["ar"]
     assert provider.requests == []
+
+
+@pytest.mark.parametrize(
+    "status, text",
+    [
+        (429, "rate limit"),
+        (503, "unavailable"),
+        (504, "504 DEADLINE_EXCEEDED"),
+        (400, "HTTP 400 invalid argument"),
+    ],
+)
+def test_a_failing_model_cools_down_for_a_minute(no_pause, status, text):
+    failing = FakeProvider([ProviderError(text, status)], "gemini:one", kind="gemini")
+    backup = FakeProvider([text_response("تم"), text_response("ثانٍ")], "gemini:two", kind="gemini")
+    agent = build([failing, backup])
+
+    assert agent.reply(1, "hi") == "تم"
+    assert agent.reply(2, "hi") == "ثانٍ"
+    assert len(failing.requests) == 1
+
+
+def test_a_signature_400_cools_the_model_for_ten_minutes(fake_clock):
+    error = ProviderError(
+        "gemini:gemini-4-hydrogen: 400 INVALID_ARGUMENT Function call is missing a "
+        "thought_signature in functionCall parts",
+        400,
+    )
+    broken = FakeProvider([error], "gemini:gemini-4-hydrogen", kind="gemini")
+    good = FakeProvider([text_response("تم"), text_response("ثانٍ")], "gemini:gemini-3.6-flash", kind="gemini")
+    agent = build([broken, good])
+
+    assert agent.reply(1, "hi") == "تم"
+    cooled = agent._cooldown["gemini:gemini-4-hydrogen"] - fake_clock.now
+    assert 599.0 <= cooled <= 600.0
+
+    assert agent.reply(2, "hi") == "ثانٍ"
+    assert len(broken.requests) == 1
+
+
+def test_every_model_cooling_is_still_tried_in_chain_order(no_pause):
+    first = FakeProvider(
+        [rate_limited(), rate_limited(), text_response("ثالث")], "gemini:one", kind="gemini"
+    )
+    second = FakeProvider([rate_limited(), rate_limited()], "gemini:two", kind="gemini")
+    agent = build([first, second])
+
+    assert agent.reply(1, "hi") == FRIENDLY_ERROR
+    assert agent.reply(2, "hi") == "ثالث"
+    assert len(first.requests) == 3
+    assert len(second.requests) == 2
+
+
+def test_a_504_on_the_third_model_falls_through_to_the_fourth(no_pause):
+    providers = [
+        FakeProvider([rate_limited()], "gemini:one", kind="gemini"),
+        FakeProvider([ProviderError("HTTP 400", 400)], "gemini:two", kind="gemini"),
+        FakeProvider([ProviderError("504 DEADLINE_EXCEEDED", 504)], "gemini:three", kind="gemini"),
+        FakeProvider([text_response("تم")], "gemini:four", kind="gemini"),
+    ]
+    agent = build(providers)
+
+    assert agent.reply(1, "hi") == "تم"
+    assert agent.last_model[1] == "gemini:four"
+    assert [len(provider.requests) for provider in providers] == [1, 1, 1, 1]
+
+
+def test_the_gateway_answers_when_every_gemini_model_fails(no_pause):
+    providers = [
+        FakeProvider([rate_limited()], "gemini:one", kind="gemini"),
+        FakeProvider([rate_limited()], "gemini:two", kind="gemini"),
+        FakeProvider([rate_limited()], "gemini:three", kind="gemini"),
+        FakeProvider([text_response("تم")], "openai:DeepSeek-V4.1-Flash", kind="openai"),
+    ]
+    agent = build(providers)
+
+    assert agent.reply(1, "hi") == "تم"
+    assert agent.last_model[1] == "openai:DeepSeek-V4.1-Flash"
+
+
+def test_under_twenty_five_seconds_left_jumps_to_the_other_provider(fake_clock):
+    """A slow first model must not starve the gateway: the next try changes provider."""
+    slow = FakeProvider(
+        [rate_limited()],
+        "gemini:gemini-4-hydrogen",
+        kind="gemini",
+        clock=fake_clock,
+        cost=51.0,
+    )
+    skipped = FakeProvider([text_response("لا")], "gemini:gemini-3.6-flash", kind="gemini")
+    gateway = FakeProvider([text_response("تم")], "openai:DeepSeek-V4.1-Flash", kind="openai")
+    agent = build([slow, skipped, gateway])
+
+    assert agent.reply(1, "hi") == "تم"
+    assert skipped.requests == []
+    assert len(gateway.requests) == 1
+    assert agent.last_model[1] == "openai:DeepSeek-V4.1-Flash"
+
+
+def test_the_stored_history_keeps_only_text(recorded_tools):
+    call = ToolCall("call-1", "search_kb", {"query": "x"})
+    reply = ModelReply(
+        tool_calls=[call], raw=object(), raw_owner="gemini:gemini-4-hydrogen"
+    )
+    agent, provider = make_agent(
+        [reply, text_response("الجواب"), text_response("جواب ثانٍ")]
+    )
+
+    assert agent.reply(1, "سؤال") == "الجواب"
+    assert agent._history[1] == [
+        {"role": "user", "content": "سؤال"},
+        {"role": "assistant", "content": "الجواب"},
+    ]
+
+    assert agent.reply(1, "سؤال ثانٍ") == "جواب ثانٍ"
+    assert all("raw" not in message for message in provider.requests[-1]["messages"])
+
+
+def test_a_bug_in_the_tool_code_is_not_a_model_error(monkeypatch):
+    def broken(name: str, arguments: dict):
+        raise RuntimeError("tool bug")
+
+    monkeypatch.setattr(loop_module, "execute_tool", broken)
+    agent, provider = make_agent([tool_response(), text_response("تم")])
+
+    with pytest.raises(RuntimeError):
+        agent.reply(1, "hi")
+    assert len(provider.requests) == 1
+
+
+def test_a_failure_logs_the_model_status_class_and_next(no_pause, caplog):
+    main = FakeProvider([rate_limited()], "gemini:gemini-4-hydrogen", kind="gemini")
+    backup = FakeProvider([text_response("تم")], "gemini:gemini-3.6-flash", kind="gemini")
+    agent = build([main, backup])
+
+    with caplog.at_level(logging.INFO, logger="agent.loop"):
+        assert agent.reply(1, "hi") == "تم"
+
+    assert (
+        "model gemini:gemini-4-hydrogen failed: status=429 class=rate_limit "
+        "next=gemini:gemini-3.6-flash"
+    ) in caplog.text
+    assert "reply served by gemini:gemini-3.6-flash" in caplog.text
+    assert "تم" not in caplog.text
+
+
+def test_the_last_failure_says_there_is_no_next_model(no_pause, caplog):
+    only = FakeProvider([rate_limited(), rate_limited()], "gemini:only", kind="gemini")
+    agent = build([only])
+
+    with caplog.at_level(logging.WARNING, logger="agent.loop"):
+        assert agent.reply(1, "hi") == FRIENDLY_ERROR
+
+    assert "next=none" in caplog.text

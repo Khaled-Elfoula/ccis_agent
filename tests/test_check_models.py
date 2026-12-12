@@ -1,11 +1,14 @@
 """Tests for scripts/check_models.py, with fake providers instead of the network."""
 
+from types import SimpleNamespace
+
 from agent.llm import ModelReply, ProviderError, ToolCall
+from agent.llm.types import tool_call_turn
 from scripts.check_models import (
     PROBE_TOOL,
     Probe,
-    check_text,
-    check_tools,
+    check_two_step,
+    gateway_report,
     key_accepted,
     main,
     reachable,
@@ -14,108 +17,139 @@ from scripts.check_models import (
 
 
 class FakeProvider:
-    """Answers with a fixed reply, or raises, and records what it was asked."""
+    """Replays the scripted replies, or raises, and records what it was asked."""
 
     kind = "gemini"
 
-    def __init__(self, reply=None, error: Exception | None = None, key: str = "fake:model") -> None:
-        self.reply = reply
-        self.error = error
+    def __init__(self, replies, key: str = "fake:model", kind: str = "gemini") -> None:
+        self.replies = list(replies)
         self.key = key
+        self.kind = kind
         self.calls: list[dict] = []
 
     def complete(self, system, messages, tools=None, timeout=None):
         self.calls.append({"system": system, "messages": messages, "tools": tools})
-        if self.error is not None:
-            raise self.error
-        return self.reply
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
 
-def test_a_text_answer_is_ok_and_shows_its_shape():
-    provider = FakeProvider(ModelReply(text="ready"))
-    probe = check_text(provider)
+def call(city: str = "Riyadh") -> ModelReply:
+    """A reply that calls the dummy tool."""
+    return ModelReply(tool_calls=[ToolCall("1", PROBE_TOOL.name, {"city": city})])
+
+
+def test_the_two_step_conversation_passes_when_the_tool_is_called_twice():
+    provider = FakeProvider([call(), call()])
+    probe = check_two_step(provider)
 
     assert probe.ok is True
-    assert probe.shape == "text='ready', tool_calls=0"
-    assert provider.calls[0]["tools"] is None
+    assert probe.shape == "report_city x2"
+    assert probe.tool_calls == 2
+    assert provider.calls[0]["tools"] == [PROBE_TOOL]
+    sent_back = provider.calls[1]["messages"][-1]
+    assert sent_back["role"] == "tool"
+    assert '"Riyadh"' in sent_back["content"]
 
 
-def test_an_empty_answer_is_a_failure():
-    probe = check_text(FakeProvider(ModelReply(text="")))
+def test_the_second_request_carries_the_first_function_call():
+    provider = FakeProvider([call(), call()])
+    check_two_step(provider)
+    messages = provider.calls[1]["messages"]
+    assert messages[-2]["role"] == "assistant"
+    assert messages[-2]["tool_calls"][0].name == PROBE_TOOL.name
+
+def test_a_text_answer_on_the_second_step_still_passes():
+    """The request after a function response was answered: the round trip works."""
+    provider = FakeProvider([call(), ModelReply(text="Riyadh")])
+    probe = check_two_step(provider)
+
+    assert probe.ok is True
+    assert probe.shape == "report_city x1, then a text answer"
+    assert probe.tool_calls == 1
+
+
+def test_a_reply_without_the_tool_call_on_the_first_step_fails():
+    probe = check_two_step(FakeProvider([ModelReply(text="Riyadh")]))
     assert probe.ok is False
-    assert probe.error == "empty reply"
+    assert probe.shape == "step 1: no tool call"
+    assert probe.error == "the model answered without calling the tool"
 
 
-def test_a_failed_call_keeps_its_reason_and_status():
-    probe = check_text(FakeProvider(error=ProviderError("gemini:m: HTTP 404", 404)))
-    assert (probe.ok, probe.error, probe.status) == (False, "gemini:m: HTTP 404", 404)
+def test_a_400_on_the_second_step_is_reported_with_its_text():
+    error = ProviderError(
+        "gemini:m: 400 INVALID_ARGUMENT Function call is missing a thought_signature", 400
+    )
+    probe = check_two_step(FakeProvider([call(), error]))
+
+    assert probe.ok is False
+    assert probe.shape == "step 2: no reply"
+    assert probe.status == 400
+    assert "thought_signature" in probe.error
+    assert probe.tool_calls == 1
 
 
 def test_a_rejected_key_is_reachable_but_not_accepted():
-    probe = check_text(FakeProvider(error=ProviderError("gemini:m: HTTP 401", 401)))
+    probe = check_two_step(FakeProvider([ProviderError("gemini:m: HTTP 401", 401)]))
     assert reachable(probe) is True
     assert key_accepted(probe) is False
 
 
 def test_a_network_error_is_not_reachable():
-    probe = check_text(FakeProvider(error=ProviderError("gemini:m: network error")))
+    probe = check_two_step(FakeProvider([ProviderError("gemini:m: network error")]))
     assert reachable(probe) is False
     assert key_accepted(probe) is True
 
 
-def test_a_tool_call_is_ok_and_shows_the_call():
-    provider = FakeProvider(ModelReply(tool_calls=[ToolCall("1", "report_city", {"city": "Riyadh"})]))
-    probe = check_tools(provider)
-
-    assert probe.ok is True
-    assert probe.shape == "report_city {'city': 'Riyadh'}"
-    assert provider.calls[0]["tools"] == [PROBE_TOOL]
-
-
-def test_an_answer_without_the_tool_call_is_not_ok():
-    probe = check_tools(FakeProvider(ModelReply(text="Riyadh")))
-    assert probe.ok is False
-    assert probe.shape == "no tool call"
-
-
-def test_the_report_gives_four_facts_for_one_model():
-    provider = FakeProvider(
-        ModelReply(text="ready", tool_calls=[ToolCall("1", "report_city", {"city": "Riyadh"})]),
-        key="gemini:one",
-    )
-    assert report(provider) == [
-        "gemini:one",
-        "  reachable: yes",
-        "  key accepted: yes",
-        "  text: yes (shape: text='ready', tool_calls=1)",
-        "  tool calls: yes (shape: report_city {'city': 'Riyadh'})",
+def test_a_pass_is_printed_as_one_line():
+    provider = FakeProvider([call(), call()], key="gemini:one")
+    assert report(provider, check_two_step(provider)) == [
+        "gemini:one: pass (report_city x2)"
     ]
 
-def test_the_report_says_no_when_a_model_cannot_serve():
-    provider = FakeProvider(error=ProviderError("openai:m: HTTP 503", 503), key="openai:primary")
-    lines = report(provider)
-    assert lines[0] == "openai:primary"
-    assert lines[1] == "  reachable: yes"
-    assert lines[2] == "  key accepted: yes"
-    assert lines[3].startswith("  text: no")
+
+def test_a_failure_prints_the_error_text():
+    provider = FakeProvider([ProviderError("gemini:one: HTTP 504", 504)], key="gemini:one")
+    assert report(provider, check_two_step(provider)) == [
+        "gemini:one: fail (step 1: no reply)",
+        "  error: gemini:one: HTTP 504",
+    ]
 
 
-def test_the_chain_is_printed_in_order(capsys):
+def test_the_gateway_report_says_what_it_can_do():
+    gateway = FakeProvider([call(), call()], key="openai:primary", kind="openai")
+    lines = gateway_report(gateway, check_two_step(gateway))
+    assert lines == [
+        "  reachable: yes",
+        "  key accepted: yes",
+        "  tool calls supported: yes",
+    ]
+
+
+def test_a_gateway_without_tool_calls_is_reported_as_unsupported():
+    gateway = FakeProvider([ModelReply(text="Riyadh")], key="openai:primary", kind="openai")
+    lines = gateway_report(gateway, check_two_step(gateway))
+    assert "  tool calls supported: no" in lines
+    assert any("not emulated" in line for line in lines)
+
+
+def test_every_model_is_printed_with_its_result(capsys):
     chain = [
-        FakeProvider(ModelReply(text="ready"), key="gemini:one"),
-        FakeProvider(ModelReply(text="ready"), key="gemini:two"),
+        FakeProvider([call(), call()], key="gemini:one"),
+        FakeProvider([ModelReply(text="no")], key="gemini:two"),
     ]
     assert main(chain) == 0
     output = capsys.readouterr().out
     assert "chain: gemini:one -> gemini:two" in output
-    assert output.count("  reachable: yes") == 2
+    assert "gemini:one: pass (report_city x2)" in output
+    assert "gemini:two: fail (step 1: no tool call)" in output
+    assert "1 of 2 models passed" in output
 
 
-def test_no_provider_answering_returns_one(capsys):
-    assert main([FakeProvider(ModelReply(text=""), key="gemini:one")]) == 1
-    output = capsys.readouterr().out
-    assert "  text: no (shape: empty reply)" in output
-    assert "no model answered" in output
+def test_no_model_passing_returns_one(capsys):
+    assert main([FakeProvider([ModelReply(text="no")], key="gemini:one")]) == 1
+    assert "no model passed" in capsys.readouterr().out
 
 
 def test_an_empty_chain_says_what_to_set(capsys):
@@ -123,34 +157,12 @@ def test_an_empty_chain_says_what_to_set(capsys):
     assert "GEMINI_API_KEY" in capsys.readouterr().out
 
 
-def test_a_gateway_without_tool_calls_gets_the_ordering_advice(capsys):
-    gateway = FakeProvider(ModelReply(text="ready"), key="openai:primary")
-    gateway.kind = "openai"
-    assert main([gateway]) == 0
-    assert "PRIMARY_PROVIDER_LAST=1" in capsys.readouterr().out
-
-def test_a_gateway_without_tool_calls_is_told_to_stay_last(capsys):
-    gateway = FakeProvider(ModelReply(text="ready"), key="openai:primary")
-    gateway.kind = "openai"
-    assert main([gateway]) == 0
-    assert "keep PRIMARY_PROVIDER_LAST=1" in capsys.readouterr().out
-
-
-def test_a_gateway_with_tool_calls_is_told_it_can_go_first(capsys):
-    gateway = FakeProvider(
-        ModelReply(text="ready", tool_calls=[ToolCall("1", "report_city", {"city": "Riyadh"})]),
-        key="openai:primary",
-    )
-    gateway.kind = "openai"
-    assert main([gateway]) == 0
-    output = capsys.readouterr().out
-    assert "tool calls work: set PRIMARY_PROVIDER_LAST=0" in output
-
 def test_a_probe_keeps_its_parts():
-    probe = Probe(ok=False, shape="no tool call", error="boom", status=400)
-    assert (probe.ok, probe.shape, probe.error, probe.status) == (
+    probe = Probe(ok=False, shape="step 1: no reply", error="boom", status=400, tool_calls=1)
+    assert (probe.ok, probe.shape, probe.error, probe.status, probe.tool_calls) == (
         False,
-        "no tool call",
+        "step 1: no reply",
         "boom",
         400,
+        1,
     )

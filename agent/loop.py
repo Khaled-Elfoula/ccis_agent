@@ -18,7 +18,13 @@ from agent.answer import (
 from agent.arabic import detect_language
 from agent.llm import ProviderError, build_providers
 from agent.llm.specs import TOOL_SPECS
-from agent.llm.types import assistant_message, user_message
+from agent.llm.types import (
+    assistant_message,
+    error_class,
+    tool_call_turn,
+    tool_result_turn,
+    user_message,
+)
 from agent.prompts import load_prompt_template, render_prompt
 from agent.tools import execute_tool
 
@@ -34,11 +40,14 @@ SHORTEN = {
 }
 MAX_INPUT_CHARS = 1000
 BUDGET_SECONDS = 75.0
-CALL_TIMEOUT = 20.0
+CALL_TIMEOUT = 15.0
 MODEL_PAUSE = 1.0
 EXTRA_PASS_DELAY = 3.0
 COOLDOWN_SECONDS = 60.0
-COOLDOWN_STATUS = {429, 503}
+SIGNATURE_COOLDOWN_SECONDS = 600.0
+# With less budget than this left, the next attempt goes to another provider.
+JUMP_SECONDS = 25.0
+COOLDOWN_STATUS = {400, 429, 503, 504}
 DROP_STATUS = {404}
 CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 FINAL_NUDGE = (
@@ -81,6 +90,29 @@ def has_foreign_script(text: str) -> bool:
             continue
         return True
     return False
+
+
+def next_index(pending: list, failed_kind: str | None, remaining: float) -> int:
+    """Which pending provider to try next.
+
+    Normally the head of the chain. With less than JUMP_SECONDS of the budget left,
+    the first model of another provider than the one that just failed, so the gateway
+    always gets a real try instead of being cut off by the budget.
+    """
+    if failed_kind is None or remaining >= JUMP_SECONDS:
+        return 0
+    for index, provider in enumerate(pending):
+        if getattr(provider, "kind", "") != failed_kind:
+            return index
+    return 0
+
+
+def next_name(pending: list, failed_kind: str | None, deadline: float) -> str:
+    """The model the next attempt will use, for the log line."""
+    if not pending:
+        return "none"
+    remaining = deadline - time.monotonic()
+    return pending[next_index(pending, failed_kind, remaining)].key
 
 
 class Agent:
@@ -136,6 +168,8 @@ class Agent:
         answer = clean_answer(answer, allowed_urls)
         self.last_tools[chat_id] = tools
         self.last_model[chat_id] = result.model
+        if result.model:
+            logger.info("reply served by %s", result.model)
         history.extend([user_message(text), assistant_message(answer)])
         del history[: max(0, len(history) - self.history_messages)]
         return answer
@@ -149,12 +183,18 @@ class Agent:
         allowed_urls: set[str],
         allowed_emails: set[str],
     ) -> TurnResult:
-        """Walk the provider chain once, then once more after a short pause."""
+        """Walk the provider chain once, then once more if the budget allows."""
         deadline = time.monotonic() + BUDGET_SECONDS
         chain = self._available()
         for attempt_pass in range(2):
-            for provider in chain:
-                if provider.key in self._dropped or time.monotonic() >= deadline:
+            pending = list(chain)
+            failed_kind: str | None = None
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                provider = pending.pop(next_index(pending, failed_kind, remaining))
+                if provider.key in self._dropped:
                     continue
                 try:
                     return self._attempt(
@@ -169,7 +209,14 @@ class Agent:
                     )
                 except ProviderError as exc:
                     self._record_failure(provider, exc)
-                    logger.warning("model %s failed: %s", provider.key, exc)
+                    failed_kind = getattr(provider, "kind", "")
+                    logger.warning(
+                        "model %s failed: status=%s class=%s next=%s",
+                        provider.key,
+                        exc.status,
+                        error_class(exc),
+                        next_name(pending, failed_kind, deadline),
+                    )
                 if time.monotonic() < deadline:
                     time.sleep(MODEL_PAUSE)
             if attempt_pass == 0 and deadline - time.monotonic() > EXTRA_PASS_DELAY:
@@ -189,7 +236,11 @@ class Agent:
         allowed_emails: set[str],
         deadline: float,
     ) -> TurnResult:
-        """Run one fresh tool loop on one provider; raise ProviderError to move on."""
+        """Run one fresh tool loop on one provider; raise ProviderError to move on.
+
+        The turn starts from the model-neutral messages only, so nothing another
+        provider produced is carried over.
+        """
         turn = [dict(message) for message in messages]
         seen: set[str] = set()
         calls = 0
@@ -203,7 +254,7 @@ class Agent:
                 system, turn, specs, timeout=min(CALL_TIMEOUT, remaining)
             )
             if reply.tool_calls:
-                turn.append({"role": "assistant", "tool_calls": reply.tool_calls})
+                turn.append(tool_call_turn(reply))
                 executed = 0
                 for call in reply.tool_calls:
                     key = f"{call.name}:{json.dumps(call.arguments, sort_keys=True, default=str)}"
@@ -223,14 +274,7 @@ class Agent:
                         allowed_emails.update(collect_emails(result))
                         if isinstance(result, dict) and result.get("ambiguous"):
                             ambiguous.append(result)
-                    turn.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call.id,
-                            "name": call.name,
-                            "content": json.dumps(result, ensure_ascii=False, default=str),
-                        }
-                    )
+                    turn.append(tool_result_turn(call, result))
                 if calls >= self.max_tool_calls or executed == 0:
                     return self._final_answer(
                         provider, turn, system, language, deadline, ambiguous
@@ -267,21 +311,31 @@ class Agent:
         return TurnResult(text, provider.key, ambiguous)
 
     def _available(self) -> list:
-        """The providers not dropped for this process and not cooling down."""
+        """The chain without the dropped models: the cooling ones are skipped first,
+        but still tried in chain order when every model is cooling."""
         now = time.monotonic()
-        return [
+        live = [provider for provider in self.providers if provider.key not in self._dropped]
+        ready = [
             provider
-            for provider in self.providers
-            if provider.key not in self._dropped
-            and self._cooldown.get(provider.key, 0.0) <= now
+            for provider in live
+            if self._cooldown.get(provider.key, 0.0) <= now
         ]
+        return ready or live
 
     def _record_failure(self, provider, exc: ProviderError) -> None:
-        """Drop a missing model for the process; cool a rate-limited one for a minute."""
+        """Drop a missing model for the process; cool a failing one before the next message.
+
+        A 400 that mentions thought_signature cools the model for ten minutes, because
+        every call after a function call would fail the same way.
+        """
         if exc.status in DROP_STATUS:
             self._dropped.add(provider.key)
-        elif exc.status in COOLDOWN_STATUS:
-            self._cooldown[provider.key] = time.monotonic() + COOLDOWN_SECONDS
+            return
+        if exc.status in COOLDOWN_STATUS:
+            seconds = COOLDOWN_SECONDS
+            if exc.status == 400 and "thought_signature" in str(exc).lower():
+                seconds = SIGNATURE_COOLDOWN_SECONDS
+            self._cooldown[provider.key] = time.monotonic() + seconds
 
 
 def _system_prompt(template: str, day, language: str) -> str:
