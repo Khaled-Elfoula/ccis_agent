@@ -47,6 +47,10 @@ cp .env.example .env      # then fill in the token and the Gemini key
 | `HISTORY_MESSAGES` | Messages kept per chat in memory, default 10 |
 | `STALE_AFTER_DAYS` | After this many days a result is flagged as possibly changed, default 30 |
 | `DB_PATH` | Optional; defaults to `db/ccis.sqlite` |
+| `MODE` | `polling` (default) or `webhook`; see *Deploy* |
+| `WEBHOOK_SECRET` | Webhook mode only: the `secret_token` Telegram sends back in `X-Telegram-Bot-Api-Secret-Token` |
+| `WEBHOOK_PATH` | Webhook mode only: the secret path Telegram posts to, a random string that is never the bot token |
+| `WEBHOOK_BASE_URL` | Webhook mode only: the public origin, default `RENDER_EXTERNAL_URL` |
 
 ### The model chain
 
@@ -96,7 +100,8 @@ python main.py
 ```
 
 `main.py` starts long polling and, on Render, a small health server (`PORT`) plus a self-ping when
-`RENDER_EXTERNAL_URL` is set. Nothing is scheduled inside the process.
+`RENDER_EXTERNAL_URL` is set. Nothing is scheduled inside the process. With `MODE=webhook` it serves
+Telegram's updates and the health check on one port instead; see *Deploy*.
 
 ## Deploy
 
@@ -108,6 +113,24 @@ python scripts/prepare_deploy.py     # checkpoint the WAL, show the size, print 
 
 It prints the exact `git add -f`, `git commit` and `git push` commands; it does not run them. Never commit
 `.env`.
+
+### Render web service (webhook mode)
+
+Render's web service expects the app to listen on `PORT`, so Telegram has to post the updates there instead of
+the bot asking for them. Set these on the Render service and the bot receives updates as Telegram posts them:
+
+| Setting | Value |
+|---|---|
+| `MODE` | `webhook` |
+| `WEBHOOK_SECRET` | A random string; Telegram sends it back in `X-Telegram-Bot-Api-Secret-Token` and the bot answers 403 without it |
+| `WEBHOOK_PATH` | A random string, the path Telegram posts to; it is never the bot token |
+| `WEBHOOK_BASE_URL` | Optional; the public origin, default `RENDER_EXTERNAL_URL` |
+
+`python main.py` then serves `GET` and `HEAD` `/` with `ok` for Render's health check, takes `POST`
+`/<WEBHOOK_PATH>` only with the right secret header, registers the webhook at startup and answers Telegram
+before the turn runs. The self-ping is not started, the webhook is left registered on shutdown so updates wait at
+Telegram instead of being lost, and a slow model cannot make Telegram resend the same update: the update is
+answered at once, deduplicated by `update_id`, and one turn per chat is capped at 80 seconds.
 
 ## Test
 

@@ -116,9 +116,17 @@ class ChatLimiter:
         return True
 
 
-def build_application(agent: Agent | None = None) -> Application:
-    """Create the Telegram application with its handlers."""
-    application = Application.builder().token(config.TELEGRAM_BOT_TOKEN).build()
+def build_application(agent: Agent | None = None, *, with_updater: bool = True) -> Application:
+    """Create the Telegram application with its handlers.
+
+    with_updater=False builds the application without the polling updater, for a
+    webhook that feeds updates in through process_update.
+    """
+    builder = Application.builder().token(config.TELEGRAM_BOT_TOKEN)
+    if not with_updater:
+        builder = builder.updater(None)
+    application = builder.build()
+
     application.bot_data["agent"] = agent or Agent()
     application.bot_data["limiter"] = ChatLimiter()
     application.add_handler(CommandHandler("start", start))
